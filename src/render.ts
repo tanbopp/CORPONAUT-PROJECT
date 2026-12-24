@@ -1,21 +1,48 @@
-import { DIVISION_MAP, DIVISIONS, type BusinessCategory, type DivisionId } from './data';
+import { DIVISIONS } from './data';
 import {
   getCategory,
   getDivisionMetrics,
+  getOfficeTierDef,
   getTotalStaffCount,
-  getUnlockedDivisionCount,
   getWealthTier,
 } from './economy';
+import { getAverageCompanyMoral, getTotalStarEmployees } from './hr';
+import {
+  HAIR_COLORS,
+  PANTS_COLORS,
+  SKIN_TONES,
+  drawCharacterSprite,
+  drawCoffeeStation,
+  drawDetailedBox,
+  drawDetailedChair,
+  drawDetailedPlant,
+  drawFloorFan,
+  drawParkedCar,
+  drawTrophyCase,
+  type CharacterAppearance,
+  type CharacterPose,
+} from './sprites';
 import type { GameState } from './state';
 
-const VW = 288;
-const VH = 216;
-const ORIGIN_X = 144;
-const ORIGIN_Y = 72;
+const VW = 360;
+const VH = 270;
+const ORIGIN_X = 180;
+const ORIGIN_Y = 82;
 const TILE_HALF_W = 14;
 const TILE_HALF_H = 7;
-const GRID_SIZE = 9;
-const WALL_H = 52;
+const WALL_H = 54;
+
+export const MAX_EMPLOYEE_SPRITES = 24;
+export const MIN_CAMERA_ZOOM = 0.5;
+export const MAX_CAMERA_ZOOM = 2.5;
+
+export type BossActivity =
+  | 'work_desk'
+  | 'inspect_staff'
+  | 'whiteboard_meeting'
+  | 'window_phone'
+  | 'coffee_break'
+  | 'crisis_pace';
 
 interface FloatingMoney {
   x: number;
@@ -38,7 +65,18 @@ interface BillParticle {
   kind: 'bill' | 'coin' | 'spark';
 }
 
-interface WalkingEmployee {
+interface BossActor {
+  gx: number;
+  gy: number;
+  targetGx: number;
+  targetGy: number;
+  activity: BossActivity;
+  activityTimer: number;
+  walkPhase: number;
+  isMoving: boolean;
+}
+
+interface EmployeeActor {
   gx: number;
   gy: number;
   targetGx: number;
@@ -46,9 +84,9 @@ interface WalkingEmployee {
   speed: number;
   pauseTimer: number;
   walkPhase: number;
-  shirtColor: string;
-  hairColor: string;
-  hasFolder: boolean;
+  pose: CharacterPose;
+  appearance: CharacterAppearance;
+  overtimeWorker: boolean;
 }
 
 interface RenderItem {
@@ -57,28 +95,18 @@ interface RenderItem {
 }
 
 interface ViewTransform {
-  offsetX: number;
-  offsetY: number;
-  scale: number;
+  baseOffsetX: number;
+  baseOffsetY: number;
+  baseScale: number;
   cssWidth: number;
   cssHeight: number;
 }
 
-// Clear isometric walkway waypoints around the central boss rug (avoids walking through desks!)
-const WALKWAY_WAYPOINTS: ReadonlyArray<{ gx: number; gy: number }> = [
-  { gx: 2.5, gy: 2.5 },
-  { gx: 4.5, gy: 2.4 },
-  { gx: 6.2, gy: 2.5 },
-  { gx: 6.3, gy: 4.4 },
-  { gx: 6.1, gy: 6.4 },
-  { gx: 4.4, gy: 6.5 },
-  { gx: 2.6, gy: 6.2 },
-  { gx: 2.5, gy: 4.4 },
-  { gx: 3.4, gy: 7.4 },
-  { gx: 5.5, gy: 7.5 },
-];
-
-const HAIR_PALETTE: readonly string[] = ['#241b29', '#4a2e1b', '#6b4226', '#1e293b', '#3f2e21'];
+export interface CameraState {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
 
 function clampByte(n: number): number {
   return Math.max(0, Math.min(255, Math.round(n)));
@@ -86,19 +114,12 @@ function clampByte(n: number): number {
 
 function shadeHex(hex: string, factor: number): string {
   const clean = hex.replace('#', '');
-  if (clean.length !== 6) {
-    return hex;
-  }
+  if (clean.length !== 6) return hex;
   const r = parseInt(clean.slice(0, 2), 16);
   const g = parseInt(clean.slice(2, 4), 16);
   const b = parseInt(clean.slice(4, 6), 16);
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
-    return hex;
-  }
-  const nr = clampByte(r * factor);
-  const ng = clampByte(g * factor);
-  const nb = clampByte(b * factor);
-  return `#${nr.toString(16).padStart(2, '0')}${ng.toString(16).padStart(2, '0')}${nb.toString(16).padStart(2, '0')}`;
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return hex;
+  return `#${clampByte(r * factor).toString(16).padStart(2, '0')}${clampByte(g * factor).toString(16).padStart(2, '0')}${clampByte(b * factor).toString(16).padStart(2, '0')}`;
 }
 
 export class OfficeRenderer {
@@ -109,29 +130,44 @@ export class OfficeRenderer {
 
   private dpr = 1;
   private view: ViewTransform = {
-    offsetX: 0,
-    offsetY: 0,
-    scale: 1,
+    baseOffsetX: 0,
+    baseOffsetY: 0,
+    baseScale: 1,
     cssWidth: VW,
     cssHeight: VH,
   };
+
+  // Camera state (zoom 0.5x..2.5x + clamped pan)
+  private zoom = 1;
+  private targetZoom = 1;
+  private panX = 0; // in CSS px relative to centered view
+  private panY = 0;
+  private targetPanX = 0;
+  private targetPanY = 0;
 
   private animTime = 0;
   private typingFrame = 0;
   private typingTimer = 0;
   private burstTimer = 0;
+  private celebrateTimer = 0;
   private deskBounce = 0;
   private clickRingTimer = 0;
+  private currentGridSize = 6;
 
   private readonly floatingTexts: FloatingMoney[] = [];
   private readonly particles: BillParticle[] = [];
-  private readonly walkers: WalkingEmployee[] = [];
-  private walkerSeed = 1;
+  private readonly employees: EmployeeActor[] = [];
+  private empSeed = 1;
 
-  // Boss desk anchor in virtual pixel space (centered at grid gx=4.5, gy=4.5)
-  private readonly bossDeskCenter = {
-    x: ORIGIN_X,
-    y: Math.round(ORIGIN_Y + 9 * TILE_HALF_H), // 135
+  private readonly boss: BossActor = {
+    gx: 3.2,
+    gy: 2.8,
+    targetGx: 3.2,
+    targetGy: 2.8,
+    activity: 'work_desk',
+    activityTimer: 9,
+    walkPhase: 0,
+    isMoving: false,
   };
 
   constructor(canvas: HTMLCanvasElement) {
@@ -160,52 +196,130 @@ export class OfficeRenderer {
     const cssWidth = Math.max(1, Math.floor(rect.width));
     const cssHeight = Math.max(1, Math.floor(rect.height));
 
-    // Cap devicePixelRatio at 2 per performance requirement
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const targetW = Math.max(1, Math.floor(cssWidth * this.dpr));
     const targetH = Math.max(1, Math.floor(cssHeight * this.dpr));
-
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
     }
 
-    const scaleX = cssWidth / VW;
-    const scaleY = cssHeight / VH;
-    let scale = Math.min(scaleX, scaleY) * 0.97;
-
-    const intScale = Math.floor(scale);
-    if (intScale >= 2 && intScale / scale >= 0.82) {
-      scale = intScale;
-    }
-    scale = Math.max(0.5, scale);
-
-    const drawW = VW * scale;
-    const drawH = VH * scale;
+    const baseScale = Math.max(0.45, Math.min(cssWidth / VW, cssHeight / VH) * 0.96);
+    const drawW = VW * baseScale;
+    const drawH = VH * baseScale;
 
     this.view = {
-      offsetX: Math.floor((cssWidth - drawW) / 2),
-      offsetY: Math.floor((cssHeight - drawH) / 2),
-      scale,
+      baseOffsetX: (cssWidth - drawW) / 2,
+      baseOffsetY: (cssHeight - drawH) / 2,
+      baseScale,
       cssWidth,
       cssHeight,
     };
+    this.clampCameraTargets();
+  }
+
+  // ==================== CAMERA ZOOM & PAN (0.5x..2.5x toward cursor/pinch) ====================
+
+  public getCameraState(): CameraState {
+    return { zoom: this.zoom, panX: this.panX, panY: this.panY };
+  }
+
+  public zoomAtClientPoint(nextZoom: number, clientX: number, clientY: number): void {
+    const clampedZoom = Math.max(MIN_CAMERA_ZOOM, Math.min(MAX_CAMERA_ZOOM, nextZoom));
+    const rect = this.canvas.getBoundingClientRect();
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+
+    const oldScale = this.view.baseScale * this.targetZoom;
+    const oldOffX = this.view.baseOffsetX + (this.view.cssWidth / 2 - this.view.baseOffsetX) * (1 - this.targetZoom) + this.targetPanX;
+    const oldOffY = this.view.baseOffsetY + (this.view.cssHeight / 2 - this.view.baseOffsetY) * (1 - this.targetZoom) + this.targetPanY;
+
+    // Virtual world pixel currently under cursor/pinch midpoint
+    const worldX = (localX - oldOffX) / Math.max(0.01, oldScale);
+    const worldY = (localY - oldOffY) / Math.max(0.01, oldScale);
+
+    this.targetZoom = clampedZoom;
+    const newScale = this.view.baseScale * clampedZoom;
+    const zeroPanOffX = this.view.baseOffsetX + (this.view.cssWidth / 2 - this.view.baseOffsetX) * (1 - clampedZoom);
+    const zeroPanOffY = this.view.baseOffsetY + (this.view.cssHeight / 2 - this.view.baseOffsetY) * (1 - clampedZoom);
+
+    this.targetPanX = localX - worldX * newScale - zeroPanOffX;
+    this.targetPanY = localY - worldY * newScale - zeroPanOffY;
+    this.clampCameraTargets();
+  }
+
+  public zoomByStep(delta: number): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    this.zoomAtClientPoint(this.targetZoom + delta, cx, cy);
+  }
+
+  public panBy(dxCss: number, dyCss: number): void {
+    this.targetPanX += dxCss;
+    this.targetPanY += dyCss;
+    this.clampCameraTargets();
+    // Apply immediately for responsive drag feel
+    this.panX = this.targetPanX;
+    this.panY = this.targetPanY;
+  }
+
+  public resetCamera(): void {
+    this.targetZoom = 1;
+    this.targetPanX = 0;
+    this.targetPanY = 0;
+  }
+
+  private clampCameraTargets(): void {
+    const maxPanX = Math.max(40, this.view.cssWidth * 0.42 * this.targetZoom);
+    const maxPanY = Math.max(30, this.view.cssHeight * 0.42 * this.targetZoom);
+    this.targetPanX = Math.max(-maxPanX, Math.min(maxPanX, this.targetPanX));
+    this.targetPanY = Math.max(-maxPanY, Math.min(maxPanY, this.targetPanY));
+  }
+
+  private getEffectiveTransform(): { offsetX: number; offsetY: number; scale: number } {
+    const scale = this.view.baseScale * this.zoom;
+    const offsetX = Math.round(
+      this.view.baseOffsetX + (this.view.cssWidth / 2 - this.view.baseOffsetX) * (1 - this.zoom) + this.panX,
+    );
+    const offsetY = Math.round(
+      this.view.baseOffsetY + (this.view.cssHeight / 2 - this.view.baseOffsetY) * (1 - this.zoom) + this.panY,
+    );
+    return { offsetX, offsetY, scale };
+  }
+
+  private getBossDeskGrid(): { gx: number; gy: number } {
+    const mid = this.currentGridSize * 0.5;
+    return { gx: mid, gy: mid };
   }
 
   public hitTestBossDesk(clientX: number, clientY: number): { hit: boolean; vx: number; vy: number } {
     const rect = this.canvas.getBoundingClientRect();
     const localX = clientX - rect.left;
     const localY = clientY - rect.top;
+    const { offsetX, offsetY, scale } = this.getEffectiveTransform();
+    const vx = (localX - offsetX) / Math.max(0.01, scale);
+    const vy = (localY - offsetY) / Math.max(0.01, scale);
 
-    const vx = (localX - this.view.offsetX) / this.view.scale;
-    const vy = (localY - this.view.offsetY) / this.view.scale;
-
-    const dx = vx - this.bossDeskCenter.x;
-    const dy = vy - (this.bossDeskCenter.y - 6);
-    const hit = Math.abs(dx) <= 46 && Math.abs(dy) <= 36;
-
+    const deskG = this.getBossDeskGrid();
+    const deskIso = this.gridToIso(deskG.gx, deskG.gy);
+    const dx = vx - deskIso.x;
+    const dy = vy - (deskIso.y - 6);
+    const hit = Math.abs(dx) <= 52 && Math.abs(dy) <= 42;
     return { hit, vx, vy };
+  }
+
+  public triggerCelebration(): void {
+    this.celebrateTimer = 2.6;
+  }
+
+  public getBossActivity(): BossActivity {
+    return this.boss.activity;
+  }
+
+  public getActiveSpriteCount(): number {
+    return this.employees.length;
   }
 
   public spawnWorkFeedback(
@@ -215,71 +329,70 @@ export class OfficeRenderer {
     vx?: number,
     vy?: number,
   ): void {
-    this.burstTimer = 0.65;
+    this.burstTimer = 1.6;
     this.deskBounce = 1;
-    this.clickRingTimer = 0.32;
+    this.clickRingTimer = 0.28;
     this.typingFrame = 1 - this.typingFrame;
     this.typingTimer = 0;
 
-    const spawnX =
-      vx !== undefined
-        ? Math.max(40, Math.min(VW - 40, vx))
-        : this.bossDeskCenter.x + (Math.random() - 0.5) * 18;
-    const spawnY =
-      vy !== undefined
-        ? Math.max(26, Math.min(VH - 34, vy - 6))
-        : this.bossDeskCenter.y - 26;
+    // Boss reacts immediately to KERJA by focusing on desk work!
+    const deskG = this.getBossDeskGrid();
+    this.boss.activity = 'work_desk';
+    this.boss.targetGx = deskG.gx - 0.1;
+    this.boss.targetGy = deskG.gy - 0.4;
+    this.boss.activityTimer = 7;
 
-    if (this.floatingTexts.length > 24) {
-      this.floatingTexts.shift();
-    }
+    const deskIso = this.gridToIso(deskG.gx, deskG.gy);
+    const spawnX = vx !== undefined ? Math.max(36, Math.min(VW - 36, vx)) : deskIso.x + (Math.random() - 0.5) * 14;
+    const spawnY = vy !== undefined ? Math.max(24, Math.min(VH - 30, vy - 8)) : deskIso.y - 26;
+
+    if (this.floatingTexts.length > 18) this.floatingTexts.shift();
     this.floatingTexts.push({
       x: spawnX,
       y: spawnY,
-      vx: (Math.random() - 0.5) * 14,
-      vy: isCrit ? -34 : -26,
+      vx: (Math.random() - 0.5) * 12,
+      vy: isCrit ? -30 : -24,
       age: 0,
-      maxAge: isCrit ? 1.15 : 0.9,
-      text: isCrit ? `VIRAL! +${label}` : `+${label}`,
+      maxAge: isCrit ? 1.0 : 0.8,
+      text: isCrit ? `3x +${label}` : `+${label}`,
       isCrit,
     });
 
-    if (!enableParticles) {
-      return;
-    }
+    if (!enableParticles || this.zoom < 0.7) return;
 
-    const count = isCrit ? 7 : 4;
+    const count = isCrit ? 5 : 3;
     for (let i = 0; i < count; i += 1) {
-      if (this.particles.length > 48) {
-        this.particles.shift();
-      }
+      if (this.particles.length > 32) this.particles.shift();
       this.particles.push({
-        x: spawnX + (Math.random() - 0.5) * 12,
+        x: spawnX + (Math.random() - 0.5) * 10,
         y: spawnY + 4,
-        vx: (Math.random() - 0.5) * 46,
-        vy: -24 - Math.random() * 28,
+        vx: (Math.random() - 0.5) * 38,
+        vy: -22 - Math.random() * 22,
         age: 0,
-        maxAge: 0.65 + Math.random() * 0.35,
-        kind: i % 3 === 0 ? 'coin' : isCrit && i === 1 ? 'spark' : 'bill',
+        maxAge: 0.55 + Math.random() * 0.25,
+        kind: i % 2 === 0 ? 'bill' : 'coin',
       });
     }
   }
+
+  // ==================== LIVING OFFICE UPDATE (BOSS AI, EMPLOYEES, DAY/NIGHT, CAMERA) ====================
 
   public updateVisuals(dt: number, state?: GameState): void {
     const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.25) : 0;
     this.animTime += safeDt;
 
-    if (this.burstTimer > 0) {
-      this.burstTimer = Math.max(0, this.burstTimer - safeDt);
-    }
-    if (this.deskBounce > 0) {
-      this.deskBounce = Math.max(0, this.deskBounce - safeDt * 6.5);
-    }
-    if (this.clickRingTimer > 0) {
-      this.clickRingTimer = Math.max(0, this.clickRingTimer - safeDt);
-    }
+    // Smooth camera lerp
+    const lerp = Math.min(1, safeDt * 12);
+    this.zoom += (this.targetZoom - this.zoom) * lerp;
+    this.panX += (this.targetPanX - this.panX) * lerp;
+    this.panY += (this.targetPanY - this.panY) * lerp;
 
-    const frameDuration = this.burstTimer > 0 ? 0.085 : 0.28;
+    if (this.burstTimer > 0) this.burstTimer = Math.max(0, this.burstTimer - safeDt);
+    if (this.celebrateTimer > 0) this.celebrateTimer = Math.max(0, this.celebrateTimer - safeDt);
+    if (this.deskBounce > 0) this.deskBounce = Math.max(0, this.deskBounce - safeDt * 6.5);
+    if (this.clickRingTimer > 0) this.clickRingTimer = Math.max(0, this.clickRingTimer - safeDt);
+
+    const frameDuration = this.burstTimer > 0 ? 0.09 : 0.28;
     this.typingTimer += safeDt;
     if (this.typingTimer >= frameDuration) {
       this.typingTimer -= frameDuration;
@@ -287,163 +400,269 @@ export class OfficeRenderer {
     }
 
     if (state && state.started) {
-      this.updateWalkers(safeDt, state);
+      const tierDef = getOfficeTierDef(state.divisions.sarpras.level);
+      this.currentGridSize = tierDef.gridSize;
+      this.updateBossAi(safeDt, state);
+      this.updateEmployeesAi(safeDt, state);
     }
 
     for (let i = this.floatingTexts.length - 1; i >= 0; i -= 1) {
-      const f = this.floatingTexts[i];
-      if (!f) continue;
+      const f = this.floatingTexts[i]!;
       f.age += safeDt;
       f.x += f.vx * safeDt;
       f.y += f.vy * safeDt;
       f.vy *= 0.96;
-      if (f.age >= f.maxAge) {
-        this.floatingTexts.splice(i, 1);
-      }
+      if (f.age >= f.maxAge) this.floatingTexts.splice(i, 1);
     }
 
     for (let i = this.particles.length - 1; i >= 0; i -= 1) {
-      const p = this.particles[i];
-      if (!p) continue;
+      const p = this.particles[i]!;
       p.age += safeDt;
       p.x += p.vx * safeDt;
       p.y += p.vy * safeDt;
-      p.vy += 65 * safeDt;
-      if (p.age >= p.maxAge) {
-        this.particles.splice(i, 1);
+      p.vy += 60 * safeDt;
+      if (p.age >= p.maxAge) this.particles.splice(i, 1);
+    }
+  }
+
+  private getHourOfDay(inGameDays: number): number {
+    // 24-hour cycle over 48 in-game days/seconds, starting at 9:00 AM
+    return (9 + inGameDays * 0.5) % 24;
+  }
+
+  private isNightTime(hour: number): boolean {
+    return hour >= 19 || hour < 5.5;
+  }
+
+  private updateBossAi(dt: number, state: GameState): void {
+    const gSize = this.currentGridSize;
+    const deskG = this.getBossDeskGrid();
+
+    // Deficit / crisis -> Boss paces anxiously holding head!
+    if (state.isDeficit && this.burstTimer <= 0) {
+      this.boss.activity = 'crisis_pace';
+    } else if (this.boss.activity === 'crisis_pace' && !state.isDeficit) {
+      this.boss.activity = 'work_desk';
+      this.boss.targetGx = deskG.gx - 0.1;
+      this.boss.targetGy = deskG.gy - 0.4;
+      this.boss.activityTimer = 5;
+    }
+
+    // Clamp boss inside current grid bounds
+    this.boss.gx = Math.max(1.1, Math.min(gSize - 1.1, this.boss.gx));
+    this.boss.gy = Math.max(1.1, Math.min(gSize - 1.1, this.boss.gy));
+
+    const dx = this.boss.targetGx - this.boss.gx;
+    const dy = this.boss.targetGy - this.boss.gy;
+    const speed = this.boss.activity === 'crisis_pace' ? 1.35 : this.burstTimer > 0 ? 1.8 : 0.95;
+
+    if (Math.abs(dx) > 0.08) {
+      this.boss.gx += Math.sign(dx) * Math.min(Math.abs(dx), speed * dt);
+      this.boss.walkPhase += dt * 7.5;
+      this.boss.isMoving = true;
+    } else if (Math.abs(dy) > 0.08) {
+      this.boss.gy += Math.sign(dy) * Math.min(Math.abs(dy), speed * dt);
+      this.boss.walkPhase += dt * 7.5;
+      this.boss.isMoving = true;
+    } else {
+      this.boss.gx = this.boss.targetGx;
+      this.boss.gy = this.boss.targetGy;
+      this.boss.isMoving = false;
+      this.boss.activityTimer -= dt;
+
+      if (this.boss.activityTimer <= 0) {
+        if (this.boss.activity === 'crisis_pace') {
+          const paceLeft = this.boss.gx > deskG.gx;
+          this.boss.targetGx = paceLeft ? Math.max(1.4, deskG.gx - 1.6) : Math.min(gSize - 1.4, deskG.gx + 1.6);
+          this.boss.targetGy = Math.min(gSize - 1.4, deskG.gy + 1.1);
+          this.boss.activityTimer = 1.4;
+        } else {
+          const cycle: readonly BossActivity[] = [
+            'work_desk',
+            'inspect_staff',
+            'whiteboard_meeting',
+            'window_phone',
+            'coffee_break',
+          ];
+          const curIdx = cycle.indexOf(this.boss.activity);
+          const next = cycle[(curIdx + 1) % cycle.length] ?? 'work_desk';
+          this.boss.activity = next;
+          if (next === 'work_desk') {
+            this.boss.targetGx = deskG.gx - 0.1;
+            this.boss.targetGy = deskG.gy - 0.4;
+            this.boss.activityTimer = 8;
+          } else if (next === 'inspect_staff') {
+            this.boss.targetGx = Math.max(1.5, deskG.gx - 1.7);
+            this.boss.targetGy = Math.min(gSize - 1.6, deskG.gy + 1.2);
+            this.boss.activityTimer = 5;
+          } else if (next === 'whiteboard_meeting') {
+            this.boss.targetGx = Math.min(gSize - 1.8, deskG.gx + 1.4);
+            this.boss.targetGy = 1.4;
+            this.boss.activityTimer = 5.5;
+          } else if (next === 'window_phone') {
+            this.boss.targetGx = 1.3;
+            this.boss.targetGy = Math.min(gSize - 1.8, deskG.gy + 0.5);
+            this.boss.activityTimer = 5;
+          } else {
+            // coffee_break
+            this.boss.targetGx = Math.min(gSize - 1.6, deskG.gx + 1.8);
+            this.boss.targetGy = Math.max(1.6, deskG.gy - 1.2);
+            this.boss.activityTimer = 4.5;
+          }
+        }
       }
     }
   }
 
-  private updateWalkers(dt: number, state: GameState): void {
-    const staffCount = getTotalStaffCount(state);
-    const unlockedDivs = getUnlockedDivisionCount(state);
+  private updateEmployeesAi(dt: number, state: GameState): void {
+    const gSize = this.currentGridSize;
+    const totalStaff = getTotalStaffCount(state);
+    const starCount = getTotalStarEmployees(state);
+    const avgMoral = getAverageCompanyMoral(state);
+    const guests = state.reputation >= 15 ? (state.reputation >= 40 ? 2 : 1) : 0;
 
-    // Spawn tiny walking employees on the isometric floor as soon as player hires staff or opens divisions!
-    const desiredWalkers =
-      staffCount === 0 && unlockedDivs <= 1
-        ? 0
-        : Math.min(10, Math.max(1, Math.floor(Math.sqrt(staffCount)) + Math.floor(unlockedDivs / 2)));
+    // 1 sprite per employee + visiting guests at high rep, strictly capped at 24 sprites!
+    const desiredCount = Math.min(MAX_EMPLOYEE_SPRITES, Math.max(0, totalStaff) + guests);
 
     const activeDivColors: string[] = [];
     for (const def of DIVISIONS) {
-      if (state.divisions[def.id].unlocked) {
-        activeDivColors.push(def.warna);
-      }
+      if (state.divisions[def.id].unlocked) activeDivColors.push(def.warna);
     }
-    if (activeDivColors.length === 0) {
-      activeDivColors.push('#3b82f6');
-    }
+    if (activeDivColors.length === 0) activeDivColors.push('#3b82f6');
 
-    while (this.walkers.length < desiredWalkers) {
-      const wpIdx = this.walkerSeed % WALKWAY_WAYPOINTS.length;
-      const nextIdx = (this.walkerSeed + 3) % WALKWAY_WAYPOINTS.length;
-      const startWp = WALKWAY_WAYPOINTS[wpIdx] ?? { gx: 2.5, gy: 2.5 };
-      const targetWp = WALKWAY_WAYPOINTS[nextIdx] ?? { gx: 6.2, gy: 2.5 };
-      const shirt = activeDivColors[this.walkerSeed % activeDivColors.length] ?? '#3b82f6';
-      const hair = HAIR_PALETTE[this.walkerSeed % HAIR_PALETTE.length] ?? '#241b29';
-      this.walkers.push({
-        gx: startWp.gx,
-        gy: startWp.gy,
-        targetGx: targetWp.gx,
-        targetGy: targetWp.gy,
-        speed: 0.72 + (this.walkerSeed % 4) * 0.14,
-        pauseTimer: (this.walkerSeed % 3) * 0.4,
-        walkPhase: this.walkerSeed * 1.1,
-        shirtColor: shirt,
-        hairColor: hair,
-        hasFolder: this.walkerSeed % 2 === 0,
+    while (this.employees.length < desiredCount) {
+      const s = this.empSeed++;
+      const skin = SKIN_TONES[s % SKIN_TONES.length]!;
+      const hair = HAIR_COLORS[(s * 3) % HAIR_COLORS.length]!;
+      const pants = PANTS_COLORS[(s * 2) % PANTS_COLORS.length]!;
+      const isGuest = s > totalStaff && guests > 0;
+      const shirt = isGuest ? '#64748b' : activeDivColors[s % activeDivColors.length]!;
+      const startPos = this.pickCorridorPoint(gSize, s);
+      const nextPos = this.pickCorridorPoint(gSize, s + 3);
+      this.employees.push({
+        gx: startPos.gx,
+        gy: startPos.gy,
+        targetGx: nextPos.gx,
+        targetGy: nextPos.gy,
+        speed: 0.65 + (s % 4) * 0.12,
+        pauseTimer: (s % 4) * 0.6,
+        walkPhase: s * 0.9,
+        pose: 'walk',
+        appearance: {
+          skin: skin.main,
+          skinDark: skin.dark,
+          hair,
+          hairStyle: (s % 4) as 0 | 1 | 2 | 3,
+          shirt,
+          shirtDark: shadeHex(shirt, 0.72),
+          pants: pants.main,
+          pantsDark: pants.dark,
+          isBoss: false,
+          isStar: false,
+          isGuest,
+        },
+        overtimeWorker: s % 3 === 0,
       });
-      this.walkerSeed += 1;
     }
 
-    if (this.walkers.length > desiredWalkers) {
-      this.walkers.length = desiredWalkers;
+    if (this.employees.length > desiredCount) {
+      this.employees.length = desiredCount;
     }
 
-    for (let i = 0; i < this.walkers.length; i += 1) {
-      const w = this.walkers[i];
-      if (!w) continue;
+    const slowMoralFactor = avgMoral < 40 ? 0.55 : 1;
 
-      if (w.pauseTimer > 0) {
-        w.pauseTimer = Math.max(0, w.pauseTimer - dt);
+    for (let i = 0; i < this.employees.length; i += 1) {
+      const emp = this.employees[i]!;
+      emp.appearance.isStar = i < starCount;
+      emp.gx = Math.max(1.1, Math.min(gSize - 1.1, emp.gx));
+      emp.gy = Math.max(1.1, Math.min(gSize - 1.1, emp.gy));
+
+      if (this.celebrateTimer > 0) {
+        emp.pose = 'celebrate';
         continue;
       }
 
-      const dx = w.targetGx - w.gx;
-      const dy = w.targetGy - w.gy;
-      const dist = Math.hypot(dx, dy);
+      if (emp.pauseTimer > 0) {
+        emp.pauseTimer = Math.max(0, emp.pauseTimer - dt);
+        continue;
+      }
 
-      if (dist < 0.08) {
-        w.gx = w.targetGx;
-        w.gy = w.targetGy;
-        w.pauseTimer = 0.6 + ((i * 7 + Math.floor(this.animTime * 3)) % 10) * 0.14;
-        // Pick a neighboring waypoint along the office corridor so walkers circle smoothly around the boss desk
-        const curIdx = WALKWAY_WAYPOINTS.findIndex(
-          (p) => Math.abs(p.gx - w.gx) < 0.2 && Math.abs(p.gy - w.gy) < 0.2,
-        );
-        const dir = (i + Math.floor(this.animTime)) % 3 === 0 ? -1 : 1;
-        const baseIdx = curIdx >= 0 ? curIdx : i % WALKWAY_WAYPOINTS.length;
-        const nextIdx = (baseIdx + dir + WALKWAY_WAYPOINTS.length) % WALKWAY_WAYPOINTS.length;
-        const nextWp = WALKWAY_WAYPOINTS[nextIdx] ?? WALKWAY_WAYPOINTS[0]!;
-        w.targetGx = nextWp.gx;
-        w.targetGy = nextWp.gy;
-        // Refresh shirt color from currently unlocked divisions occasionally
-        w.shirtColor = activeDivColors[(i + Math.floor(this.animTime / 20)) % activeDivColors.length] ?? w.shirtColor;
+      const dx = emp.targetGx - emp.gx;
+      const dy = emp.targetGy - emp.gy;
+      const step = emp.speed * slowMoralFactor * dt;
+
+      if (Math.abs(dx) > 0.08) {
+        emp.gx += Math.sign(dx) * Math.min(Math.abs(dx), step);
+        emp.walkPhase += dt * (avgMoral < 40 ? 4.5 : 7.2);
+        emp.pose = i % 5 === 0 ? 'carry' : 'walk';
+      } else if (Math.abs(dy) > 0.08) {
+        emp.gy += Math.sign(dy) * Math.min(Math.abs(dy), step);
+        emp.walkPhase += dt * (avgMoral < 40 ? 4.5 : 7.2);
+        emp.pose = i % 5 === 0 ? 'carry' : 'walk';
       } else {
-        const step = Math.min(dist, w.speed * dt);
-        w.gx += (dx / dist) * step;
-        w.gy += (dy / dist) * step;
-        w.walkPhase += dt * 7.5;
+        emp.gx = emp.targetGx;
+        emp.gy = emp.targetGy;
+        emp.pauseTimer = 1.6 + ((i * 5 + Math.floor(this.animTime)) % 4) * 0.7;
+        // Pick realistic activity pose while paused
+        if (avgMoral < 40) {
+          emp.pose = 'yawn';
+        } else {
+          const poses: readonly CharacterPose[] = ['type', 'coffee', 'chat', 'phone', 'carry'];
+          emp.pose = poses[(i + Math.floor(this.animTime / 5)) % poses.length] ?? 'type';
+        }
+        const nextPt = this.pickCorridorPoint(gSize, i + Math.floor(this.animTime * 0.7) + 2);
+        emp.targetGx = nextPt.gx;
+        emp.targetGy = nextPt.gy;
       }
     }
   }
 
+  private pickCorridorPoint(gSize: number, seed: number): { gx: number; gy: number } {
+    const mid = gSize * 0.5;
+    const min = 1.4;
+    const max = Math.max(2.6, gSize - 1.4);
+    const ring: ReadonlyArray<{ gx: number; gy: number }> = [
+      { gx: min, gy: min + 0.6 },
+      { gx: mid, gy: min + 0.2 },
+      { gx: max - 0.3, gy: min + 0.6 },
+      { gx: max - 0.2, gy: mid },
+      { gx: max - 0.4, gy: max - 0.4 },
+      { gx: mid, gy: max - 0.3 },
+      { gx: min + 0.4, gy: max - 0.4 },
+      { gx: min + 0.2, gy: mid },
+    ];
+    return ring[((seed % ring.length) + ring.length) % ring.length]!;
+  }
+
+  // ==================== MAIN RENDER PIPELINE ====================
+
   public render(state: GameState): void {
     const cat = getCategory(state);
-    const theme = cat?.warnaTema ?? '#3b82f6';
-    const accent = cat?.warnaAksen ?? '#93c5fd';
+    const theme = cat?.warnaTema ?? '#2563eb';
+    const accent = cat?.warnaAksen ?? '#bfdbfe';
 
-    // Ensure walkers exist even if render() is called directly in headless tests
-    if (state.started && this.walkers.length === 0) {
-      this.updateWalkers(0.016, state);
+    if (state.started) {
+      const tierDef = getOfficeTierDef(state.divisions.sarpras.level);
+      this.currentGridSize = tierDef.gridSize;
+      if (this.employees.length === 0 && getTotalStaffCount(state) > 0) {
+        this.updateEmployeesAi(0.016, state);
+      }
     }
 
-    this.renderPixelScene(state, cat, theme, accent);
+    const hour = this.getHourOfDay(state.inGameDays);
+    const isNight = this.isNightTime(hour);
+    this.renderPixelScene(state, theme, accent, hour, isNight);
 
     const ctx = this.ctx;
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.imageSmoothingEnabled = false;
 
-    const { cssWidth, cssHeight, offsetX, offsetY, scale } = this.view;
+    const { cssWidth, cssHeight } = this.view;
+    const { offsetX, offsetY, scale } = this.getEffectiveTransform();
 
-    const bgGrad = ctx.createLinearGradient(0, 0, 0, cssHeight);
-    bgGrad.addColorStop(0, '#141326');
-    bgGrad.addColorStop(0.55, '#1d1b33');
-    bgGrad.addColorStop(1, '#121022');
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, cssWidth, cssHeight);
-
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.035)';
-    const dotStep = 18;
-    for (let y = 10; y < cssHeight; y += dotStep) {
-      for (let x = 10; x < cssWidth; x += dotStep) {
-        ctx.fillRect(x, y, 2, 2);
-      }
-    }
-
-    const aura = ctx.createRadialGradient(
-      cssWidth * 0.5,
-      cssHeight * 0.52,
-      10,
-      cssWidth * 0.5,
-      cssHeight * 0.52,
-      Math.max(cssWidth, cssHeight) * 0.45,
-    );
-    aura.addColorStop(0, `${theme}28`);
-    aura.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = aura;
+    // Calm neutral backdrop (no purple-blue gradient!)
+    ctx.fillStyle = isNight ? '#111318' : '#181a20';
     ctx.fillRect(0, 0, cssWidth, cssHeight);
 
     ctx.imageSmoothingEnabled = false;
@@ -459,183 +678,741 @@ export class OfficeRenderer {
       Math.round(VH * scale),
     );
 
-    this.renderFloatingTextOverlay(ctx);
-
-    if (state.started && state.totalClicks < 3) {
-      this.renderTapHintOverlay(ctx, theme);
-    }
-
-    if (state.started) {
-      this.renderStatusAlertOverlay(ctx, state);
-    }
+    this.renderFloatingTextOverlay(ctx, offsetX, offsetY, scale);
+    this.renderSpriteOverflowBadge(ctx, state);
 
     ctx.restore();
   }
 
   private renderPixelScene(
     state: GameState,
-    cat: BusinessCategory | null,
     theme: string,
     accent: string,
+    hour: number,
+    isNight: boolean,
   ): void {
     const p = this.pctx;
     p.clearRect(0, 0, VW, VH);
 
+    const tier = Math.min(6, Math.max(1, state.divisions.sarpras.level));
+    const gSize = this.currentGridSize;
     const metrics = getDivisionMetrics(state);
     const wealthTier = getWealthTier(state.money);
-    const level = state.companyLevel;
+    const detailed = this.zoom >= 0.72 && state.enableParticles;
 
-    // 1. Isometric base drop shadow & floor slab
-    this.drawFloorSlab();
+    // 1. Tier 6 Outdoor Parking Strip + Exterior Building Base
+    if (tier >= 6) {
+      this.drawTier6Exterior(gSize, state.companyName || 'CORPONAUT', theme);
+    }
 
-    // 2. Isometric wooden floor tiles + themed office rug + division floor carpets!
-    this.drawFloorTilesAndZones(state, theme, accent, level);
+    // 2. Floor Slab & Textured Isometric Wood / Carpet Floor
+    this.drawFloorSlab(gSize, tier);
+    this.drawFloorTiles(state, gSize, tier, theme, accent, detailed, isNight);
 
-    // 3. Left & Right isometric walls (with Sarpras AC unit, window, chart, banner, clock)
-    this.drawBackWalls(state, theme, accent, level, metrics.sarprasWarning);
+    // 3. Textured Back Walls (cracked garage at Tier 1 -> glass facade & logo at Tier 5-6)
+    this.drawBackWalls(state, gSize, tier, theme, accent, hour, isNight, metrics.sarprasWarning);
 
-    // 4. Depth-sorted isometric room objects & tiny walking pixel employees!
+    // 4. Depth-Sorted Room Objects, Division Furniture, Boss, Employees, Boxes & Money
     const items: RenderItem[] = [];
+    const deskG = this.getBossDeskGrid();
 
-    // Back-corner lush plant (clear of IT server rack!)
+    // Tier 1: Spinning Floor Fan!
+    if (tier === 1) {
+      const fanPos = this.gridToIso(1.3, 4.4);
+      items.push({
+        depth: 5.7,
+        draw: () => drawFloorFan(p, fanPos.x, fanPos.y, Math.floor(this.animTime * 8)),
+      });
+    }
+
+    // Tier 2+: Potted plants & Stock rack
+    if (tier >= 2) {
+      const pl1 = this.gridToIso(1.1, 1.1);
+      items.push({
+        depth: 2.2,
+        draw: () => drawDetailedPlant(p, pl1.x, pl1.y + 4, Math.sin(this.animTime * 2) > 0.7 ? 1 : 0),
+      });
+    }
+    if (tier >= 5) {
+      const pl2 = this.gridToIso(gSize - 1.2, 1.2);
+      const pl3 = this.gridToIso(1.2, gSize - 1.3);
+      items.push({ depth: gSize, draw: () => drawDetailedPlant(p, pl2.x, pl2.y + 4, 0) });
+      items.push({ depth: gSize, draw: () => drawDetailedPlant(p, pl3.x, pl3.y + 4, 0) });
+    }
+
+    // Tier 3+: Pantry Coffee Station
+    if (tier >= 3 || state.hrFacilities.kopi) {
+      const cofG = { gx: Math.min(gSize - 1.4, deskG.gx + 2.0), gy: 1.3 };
+      const cofIso = this.gridToIso(cofG.gx, cofG.gy);
+      items.push({
+        depth: cofG.gx + cofG.gy,
+        draw: () => {
+          this.drawIsoBox(cofIso.x, cofIso.y - 8, 5, 4, 7, '#cbd5e1', '#94a3b8', '#64748b');
+          drawCoffeeStation(p, cofIso.x, cofIso.y - 4, Math.floor(this.animTime * 3));
+        },
+      });
+    }
+
+    // Tier 4+: Glass Partition Dividers & Lounge Sofa
+    if (tier >= 4) {
+      const partIso = this.gridToIso(2.3, 1.4);
+      items.push({
+        depth: 3.7,
+        draw: () => this.drawGlassPartition(partIso.x, partIso.y - 16),
+      });
+    }
+
+    // High Reputation: Trophy Case
+    if (state.reputation >= 12) {
+      const trIso = this.gridToIso(gSize - 1.8, 1.1);
+      items.push({
+        depth: gSize - 0.7,
+        draw: () => drawTrophyCase(p, trIso.x, trIso.y + 2),
+      });
+    }
+
+    // Unlocked Division Workstations (placed proportionally inside current gridSize!)
+    this.enqueueDivisionProps(items, state, gSize, tier);
+
+    // Overcrowded office extra cramped desks when Sarpras is overloaded
+    if (metrics.sarprasWarning) {
+      const crIso = this.gridToIso(1.6, gSize - 1.8);
+      items.push({
+        depth: 1.6 + gSize - 1.8,
+        draw: () => this.drawDetailedDesk(crIso.x, crIso.y - 6, '#9a6b43', false, true, false),
+      });
+    }
+
+    // Detailed Boss Desk & Chair at center
+    const deskIso = this.gridToIso(deskG.gx, deskG.gy);
+    const bounce = this.deskBounce > 0.35 ? 1 : 0;
     items.push({
-      depth: 1.6,
-      draw: () => this.drawPlant(144, 72, 0),
+      depth: deskG.gx + deskG.gy - 0.5,
+      draw: () => drawDetailedChair(p, deskIso.x + 11, deskIso.y - 8, shadeHex(theme, 0.75)),
     });
-
-    // Level 3+ or Sarpras Lv.2+ adds left-corner plant
-    if (level >= 3 || state.divisions.sarpras.level >= 2) {
-      items.push({
-        depth: 7.4,
-        draw: () => this.drawPlant(46, 118, 1),
-      });
-    }
-
-    // Division 2: Korespondensi & Administrasi (back-left archive & inbox station)
-    if (state.divisions.administrasi.unlocked) {
-      items.push({
-        depth: 3.1,
-        draw: () => this.drawDivisionAdministrasi(),
-      });
-    }
-
-    // Division 3: FAT (Finance, Accounting, Tax — ledger desk & steel safe)
-    if (state.divisions.fat.unlocked) {
-      items.push({
-        depth: 5.2,
-        draw: () => this.drawDivisionFat(),
-      });
-    }
-
-    // Division 4: R&D (Riset & Pengembangan — lab bench & glowing beaker)
-    if (state.divisions.rnd.unlocked) {
-      items.push({
-        depth: 3.2,
-        draw: () => this.drawDivisionRnd(),
-      });
-    }
-
-    // Division 5: E-Commerce (packing station & marketplace screen)
-    if (state.divisions.ecommerce.unlocked) {
-      items.push({
-        depth: 7.2,
-        draw: () => this.drawDivisionEcommerce(),
-      });
-    }
-
-    // Division 6: HCGA (HR lounge, water cooler & whiteboard)
-    if (state.divisions.hcga.unlocked) {
-      items.push({
-        depth: 5.0,
-        draw: () => this.drawDivisionHcga(metrics.hcgaWarning),
-      });
-    }
-
-    // Division 7: Retail / Operasional Toko (display shelf & POS counter)
-    if (state.divisions.retail_ops.unlocked) {
-      items.push({
-        depth: 11.8,
-        draw: () => this.drawDivisionRetailOps(),
-      });
-    }
-
-    // Division 8: Marketing & Branding (creative easel & studio desk)
-    if (state.divisions.marketing.unlocked) {
-      items.push({
-        depth: 6.8,
-        draw: () => this.drawDivisionMarketing(),
-      });
-    }
-
-    // Division 9: IT & Sistem (blinking server racks!)
-    if (state.divisions.it_system.unlocked) {
-      items.push({
-        depth: 8.2,
-        draw: () => this.drawDivisionItSystem(),
-      });
-    }
-
-    // Division 10: Legal & Kepatuhan (mahogany contract desk & law bookshelf)
-    if (state.divisions.legal.unlocked) {
-      items.push({
-        depth: 12.6,
-        draw: () => this.drawDivisionLegal(),
-      });
-    }
-
-    // Boss Executive Workstation (always focal center around gx=4.5, gy=4.5 -> depth = 9.0)
-    const bounceOffset = this.deskBounce > 0.35 ? 1 : 0;
     items.push({
-      depth: 9.0,
+      depth: deskG.gx + deskG.gy + 0.1,
       draw: () => {
-        this.drawBossWorkstation(
-          this.bossDeskCenter.x,
-          this.bossDeskCenter.y + bounceOffset,
-          theme,
-          accent,
-          level,
-          cat !== null,
+        this.drawDetailedDesk(
+          deskIso.x,
+          deskIso.y - 10 + bounce,
+          tier === 1 ? '#8c6644' : tier >= 5 ? '#7c4727' : '#a87243',
+          this.burstTimer > 0,
+          tier === 1,
+          true,
         );
         if (this.clickRingTimer > 0) {
-          const progress = 1 - this.clickRingTimer / 0.32;
-          const rx = Math.round(24 + progress * 16);
-          const ry = Math.round(12 + progress * 8);
-          this.drawIsoRing(this.bossDeskCenter.x, this.bossDeskCenter.y - 4, rx, ry, accent);
+          const prog = 1 - this.clickRingTimer / 0.28;
+          this.drawIsoRing(deskIso.x, deskIso.y - 2, Math.round(20 + prog * 14), Math.round(10 + prog * 7), accent);
         }
       },
     });
 
-    // Cardboard boxes (front-left)
+    // Living Boss Character (EXACT same 10x18 body scale as every employee!)
+    const bossIso = this.gridToIso(this.boss.gx, this.boss.gy);
+    const bossApp: CharacterAppearance = {
+      skin: SKIN_TONES[0]!.main,
+      skinDark: SKIN_TONES[0]!.dark,
+      hair: HAIR_COLORS[0]!,
+      hairStyle: 0,
+      shirt: shadeHex(theme, 0.85),
+      shirtDark: shadeHex(theme, 0.6),
+      pants: '#1e2433',
+      pantsDark: '#121621',
+      isBoss: true,
+      tieColor: accent,
+    };
+    const bossPose: CharacterPose =
+      this.celebrateTimer > 0
+        ? 'celebrate'
+        : this.boss.isMoving
+          ? this.boss.activity === 'crisis_pace'
+            ? 'stress'
+            : 'walk'
+          : this.boss.activity === 'work_desk'
+            ? 'type'
+            : this.boss.activity === 'window_phone'
+              ? 'phone'
+              : this.boss.activity === 'coffee_break'
+                ? 'coffee'
+                : this.boss.activity === 'crisis_pace'
+                  ? 'stress'
+                  : 'chat';
+
     items.push({
-      depth: 9.8,
-      draw: () => this.drawCardboardBoxes(84, 134, level),
+      depth: this.boss.gx + this.boss.gy,
+      draw: () =>
+        drawCharacterSprite(
+          p,
+          bossIso.x,
+          bossIso.y,
+          bossApp,
+          bossPose,
+          bossPose === 'walk' ? Math.floor(this.boss.walkPhase) : this.typingFrame,
+        ),
     });
 
-    // Growing Money Stacks (right floor)
-    items.push({
-      depth: 10.6,
-      draw: () => this.drawMoneyStacks(wealthTier),
-    });
-
-    // Tiny walking pixel employees sorted cleanly into the 3D isometric depth!
-    for (const w of this.walkers) {
-      const wDepth = w.gx + w.gy;
+    // Living Employees (at night, non-overtime workers gradually leave!)
+    for (let i = 0; i < this.employees.length; i += 1) {
+      const emp = this.employees[i]!;
+      if (isNight && !emp.overtimeWorker && i % 2 === 0) continue;
+      const eIso = this.gridToIso(emp.gx, emp.gy);
       items.push({
-        depth: wDepth,
-        draw: () => this.drawWalkingEmployee(w),
+        depth: emp.gx + emp.gy,
+        draw: () =>
+          drawCharacterSprite(
+            p,
+            eIso.x,
+            eIso.y,
+            emp.appearance,
+            emp.pose,
+            emp.pose === 'walk' || emp.pose === 'carry' ? Math.floor(emp.walkPhase) : this.typingFrame,
+          ),
       });
     }
 
+    // Detailed Cardboard Boxes (front-left)
+    const boxIso = this.gridToIso(1.6, gSize - 1.5);
+    items.push({
+      depth: 1.6 + gSize - 1.5,
+      draw: () => {
+        drawDetailedBox(p, boxIso.x - 6, boxIso.y + 4);
+        drawDetailedBox(p, boxIso.x + 6, boxIso.y + 8);
+        if (tier === 1 || metrics.sarprasWarning) {
+          drawDetailedBox(p, boxIso.x - 5, boxIso.y - 4);
+        }
+      },
+    });
+
+    // Growing Money Stacks (front-right)
+    const moneyG = { gx: gSize - 1.9, gy: Math.min(gSize - 2.2, deskG.gy + 0.6) };
+    const moneyIso = this.gridToIso(moneyG.gx, moneyG.gy);
+    items.push({
+      depth: moneyG.gx + moneyG.gy,
+      draw: () => this.drawMoneyStacks(moneyIso.x, moneyIso.y - 4, wealthTier),
+    });
+
+    // Sort strictly back-to-front by isometric depth!
     items.sort((a, b) => a.depth - b.depth);
     for (const item of items) {
       item.draw();
     }
 
-    // Pixel bill/coin/spark particles flying on top of everything
-    this.drawPixelParticles();
+    // 5. Ceiling Hanging Lamps + Night / Deficit Lighting Overlay
+    this.drawLightingAndLamps(gSize, tier, isNight, state.isDeficit);
+
+    // 6. Click Bill / Coin Particles
+    if (detailed) {
+      this.drawPixelParticles();
+    }
   }
 
-  // --- Low-level pixel-exact primitives (zero anti-aliasing!) ---
+  private enqueueDivisionProps(items: RenderItem[], state: GameState, gSize: number, tier: number): void {
+    const p = this.pctx;
+    const maxG = gSize - 1.4;
+
+    if (state.divisions.administrasi.unlocked) {
+      const pos = this.gridToIso(1.2, 2.2);
+      items.push({
+        depth: 3.4,
+        draw: () => {
+          // Filing cabinet with door seams & handles
+          this.drawIsoBox(pos.x - 6, pos.y - 16, 4, 4, 15, '#94a3b8', '#64748b', '#475569');
+          this.px(pos.x - 10, pos.y - 6, 4, 1, '#1e293b');
+          this.px(pos.x - 9, pos.y - 4, 2, 1, '#e2e8f0');
+          this.px(pos.x - 10, pos.y, 4, 1, '#1e293b');
+          this.px(pos.x - 9, pos.y + 2, 2, 1, '#e2e8f0');
+        },
+      });
+    }
+
+    if (state.divisions.fat.unlocked) {
+      const pos = this.gridToIso(1.2, Math.min(maxG, 3.8));
+      items.push({
+        depth: 1.2 + Math.min(maxG, 3.8),
+        draw: () => {
+          // Steel safe + green ledger terminal
+          this.drawIsoBox(pos.x - 6, pos.y - 12, 4, 4, 11, '#64748b', '#475569', '#334155');
+          this.px(pos.x - 5, pos.y - 4, 3, 3, '#eab308');
+          this.drawDetailedDesk(pos.x + 8, pos.y - 6, '#3f6a5a', false, false, false);
+        },
+      });
+    }
+
+    if (state.divisions.rnd.unlocked) {
+      const pos = this.gridToIso(2.7, 1.2);
+      items.push({
+        depth: 3.9,
+        draw: () => {
+          this.drawDetailedDesk(pos.x, pos.y - 8, '#5b4b7a', true, false, false);
+          this.px(pos.x + 5, pos.y - 9, 2, 4, '#22d3ee');
+        },
+      });
+    }
+
+    if (state.divisions.ecommerce.unlocked) {
+      const pos = this.gridToIso(1.3, Math.min(maxG, 5.2));
+      items.push({
+        depth: 1.3 + Math.min(maxG, 5.2),
+        draw: () => {
+          this.drawDetailedDesk(pos.x, pos.y - 8, '#9a5b32', false, false, false);
+          drawDetailedBox(p, pos.x - 8, pos.y + 4);
+        },
+      });
+    }
+
+    if (state.divisions.hcga.unlocked) {
+      const pos = this.gridToIso(Math.min(maxG, 4.4), 1.2);
+      items.push({
+        depth: Math.min(maxG, 4.4) + 1.2,
+        draw: () => {
+          // Water dispenser + lounge table
+          this.drawIsoBox(pos.x - 8, pos.y - 14, 3, 3, 11, '#e2e8f0', '#cbd5e1', '#94a3b8');
+          this.drawIsoBox(pos.x - 8, pos.y - 20, 2, 2, 6, '#7dd3fc', '#38bdf8', '#0284c7');
+          this.drawIsoBox(pos.x + 6, pos.y - 8, 5, 4, 6, '#9f4a6b', '#7f3552', '#5e233a');
+        },
+      });
+    }
+
+    if (state.divisions.retail_ops.unlocked && tier >= 3) {
+      const pos = this.gridToIso(Math.min(maxG, 3.8), maxG);
+      items.push({
+        depth: Math.min(maxG, 3.8) + maxG,
+        draw: () => {
+          // Retail display counter
+          this.drawIsoBox(pos.x, pos.y - 10, 7, 4, 8, '#e2e8f0', '#991b1b', '#7f1d1d');
+          this.px(pos.x - 4, pos.y - 7, 3, 3, '#1e293b');
+          this.px(pos.x + 3, pos.y - 6, 2, 3, '#facc15');
+        },
+      });
+    }
+
+    if (state.divisions.marketing.unlocked) {
+      const pos = this.gridToIso(Math.min(maxG, 6.2), 1.2);
+      items.push({
+        depth: Math.min(maxG, 6.2) + 1.2,
+        draw: () => {
+          // Creative whiteboard easel
+          this.px(pos.x - 4, pos.y - 20, 10, 11, '#334155');
+          this.px(pos.x - 3, pos.y - 19, 8, 9, '#f8fafc');
+          this.px(pos.x - 2, pos.y - 17, 5, 2, '#2563eb');
+          this.px(pos.x - 2, pos.y - 14, 4, 2, '#16a34a');
+          this.px(pos.x, pos.y - 9, 1, 7, '#475569');
+        },
+      });
+    }
+
+    if (state.divisions.it_system.unlocked) {
+      const pos = this.gridToIso(maxG, 1.5);
+      items.push({
+        depth: maxG + 1.5,
+        draw: () => {
+          // Detailed Server Rack with blinking LEDs
+          this.drawIsoBox(pos.x, pos.y - 22, 5, 4, 22, '#334155', '#1e293b', '#0f172a');
+          const tick = Math.floor(this.animTime * 5);
+          for (let r = 0; r < 5; r += 1) {
+            const ly = pos.y - 13 + r * 3;
+            this.px(pos.x - 6, ly, 5, 1, '#475569');
+            this.px(pos.x - 5, ly, 1, 1, (tick + r) % 3 !== 0 ? '#22d3ee' : '#155e75');
+            this.px(pos.x - 3, ly, 1, 1, (tick + r * 2) % 2 === 0 ? '#4ade80' : '#14532d');
+          }
+        },
+      });
+    }
+
+    if (state.divisions.legal.unlocked) {
+      const pos = this.gridToIso(maxG, Math.min(maxG, 5.8));
+      items.push({
+        depth: maxG + Math.min(maxG, 5.8),
+        draw: () => {
+          this.drawIsoBox(pos.x + 5, pos.y - 16, 4, 3, 15, '#78350f', '#5c280b', '#451a03');
+          this.drawDetailedDesk(pos.x - 5, pos.y - 8, '#475569', false, false, false);
+        },
+      });
+    }
+  }
+
+  // ==================== DETAILED PROCEDURAL FURNITURE & ROOMS ====================
+
+  private drawDetailedDesk(
+    cx: number,
+    cy: number,
+    woodHex: string,
+    screenActive: boolean,
+    rickety: boolean,
+    isBossDesk: boolean,
+  ): void {
+    const topC = woodHex;
+    const leftC = shadeHex(woodHex, 0.78);
+    const rightC = shadeHex(woodHex, 0.62);
+    const ax = isBossDesk ? 13 : 9;
+    const ay = isBossDesk ? 7 : 5;
+
+    // Ground shadow
+    this.drawIsoDiamond(cx, cy + 8, ax + 1, ay + 1, 'rgba(10,12,20,0.28)');
+
+    // Desk legs / drawer pedestals with brass handles
+    this.drawIsoBox(cx - (isBossDesk ? 8 : 5), cy + 4, 3, 4, 9, topC, leftC, rightC);
+    this.drawIsoBox(cx + (isBossDesk ? 8 : 5), cy + (isBossDesk ? 12 : 8), 3, 4, 9, topC, leftC, rightC);
+    if (!rickety) {
+      this.px(cx - (isBossDesk ? 11 : 8), cy + 12, 2, 1, '#eab308');
+      this.px(cx + (isBossDesk ? 5 : 2), cy + (isBossDesk ? 20 : 16), 2, 1, '#eab308');
+    }
+
+    // Tabletop with dark outline trim & wood grain pixels
+    this.drawIsoBox(cx, cy - 2, ax, ay, 3, topC, leftC, rightC);
+    this.px(cx - 4, cy + 3, 5, 1, shadeHex(topC, 1.12));
+    this.px(cx + 2, cy + 6, 4, 1, shadeHex(topC, 0.88));
+
+    // Monitor with power cable, glowing chart/code screen, keyboard, mouse, mug, papers
+    const mx = cx - 2;
+    const my = cy - 9;
+    // Dark monitor cable trailing down back
+    this.px(mx - 2, my + 8, 1, 6, '#151722');
+    // Monitor stand + bezel
+    this.px(mx + 1, my + 8, 2, 3, '#334155');
+    this.drawIsoBox(mx, my, 2, 5, 7, '#475569', '#334155', '#1e293b');
+    const scrC = screenActive ? '#22c55e' : '#38bdf8';
+    for (let j = 0; j < 4; j += 1) {
+      this.px(mx + 2 - 2 * j, my + 3 + j, 2, 5, scrC);
+      if ((j + this.typingFrame) % 2 === 0) {
+        this.px(mx + 2 - 2 * j, my + 4 + j, 2, 1, '#e0f2fe');
+      }
+    }
+
+    // Keyboard & mouse
+    this.px(cx + 2, cy + 5, 5, 2, '#1e293b');
+    this.px(cx + 3, cy + 5, 3, 1, '#94a3b8');
+    this.px(cx + 9, cy + 7, 2, 2, '#e2e8f0');
+
+    // Coffee mug + papers on boss desk
+    if (isBossDesk) {
+      this.px(cx + 12, cy + 8, 4, 3, '#f8fafc');
+      this.px(cx + 13, cy + 9, 2, 1, '#94a3b8');
+      this.px(cx - 9, cy + 4, 3, 3, '#f1f5f9');
+      this.px(cx - 8, cy + 4, 1, 1, '#5c3a21');
+    }
+  }
+
+  private drawGlassPartition(x: number, y: number): void {
+    for (let i = 0; i < 16; i += 1) {
+      const px = x + i * 2;
+      const py = y + i;
+      this.px(px, py, 2, 14, 'rgba(186, 230, 253, 0.24)');
+      this.px(px, py, 2, 1, '#94a3b8');
+      this.px(px, py + 13, 2, 1, '#64748b');
+    }
+  }
+
+  private drawTier6Exterior(gSize: number, companyName: string, theme: string): void {
+    // Mini outdoor parking strip at front-right exterior of Tier 6 Own Building!
+    const pBase = this.gridToIso(gSize + 0.6, 2.2);
+    this.drawIsoDiamond(pBase.x, pBase.y, 14, 24, '#272a34');
+    // Parking bay lines
+    this.px(pBase.x - 8, pBase.y + 14, 8, 1, '#cbd5e1');
+    this.px(pBase.x - 14, pBase.y + 22, 8, 1, '#cbd5e1');
+    drawParkedCar(this.pctx, pBase.x - 2, pBase.y + 16, '#3b82f6');
+    drawParkedCar(this.pctx, pBase.x - 10, pBase.y + 26, theme);
+
+    // Rooftop / top-corner signboard for Tier 6 Own Building
+    const signX = ORIGIN_X - 38;
+    const signY = ORIGIN_Y - WALL_H - 16;
+    this.px(signX, signY, 76, 12, '#1e222e');
+    this.px(signX + 1, signY + 1, 74, 10, theme);
+    this.pctx.fillStyle = '#ffffff';
+    this.pctx.font = 'bold 7px monospace';
+    this.pctx.textAlign = 'center';
+    this.pctx.textBaseline = 'middle';
+    this.pctx.fillText(companyName.slice(0, 12).toUpperCase(), ORIGIN_X, signY + 6);
+  }
+
+  private drawFloorSlab(gSize: number, tier: number): void {
+    const slabHalf = gSize * TILE_HALF_H;
+    this.drawIsoDiamond(ORIGIN_X, ORIGIN_Y + 11, slabHalf, slabHalf, 'rgba(0, 0, 0, 0.35)');
+    const sideL = tier >= 5 ? '#334155' : '#2a2d38';
+    const sideR = tier >= 5 ? '#1e293b' : '#1f222b';
+    this.drawIsoBox(ORIGIN_X, ORIGIN_Y, slabHalf, slabHalf, 8, '#3f352b', sideL, sideR);
+  }
+
+  private drawFloorTiles(
+    state: GameState,
+    gSize: number,
+    tier: number,
+    theme: string,
+    accent: string,
+    detailed: boolean,
+    isNight: boolean,
+  ): void {
+    // Tier 1: worn concrete/garage wood; Tier 2-3: warm wood planks; Tier 4-6: polished corporate floor
+    const tileA = tier === 1 ? '#7d776e' : tier <= 3 ? '#c6976a' : '#b89674';
+    const tileB = tier === 1 ? '#736d65' : tier <= 3 ? '#bb8c5f' : '#ae8b69';
+    const grain = tier === 1 ? '#615c54' : '#9c6e44';
+
+    for (let gx = 0; gx < gSize; gx += 1) {
+      for (let gy = 0; gy < gSize; gy += 1) {
+        const pos = this.gridToIso(gx, gy);
+        const alt = (gx + gy) % 2 === 0;
+        this.drawIsoDiamond(pos.x, pos.y, TILE_HALF_H, TILE_HALF_H, alt ? tileA : tileB);
+        if (detailed) {
+          this.px(pos.x - 4, pos.y + 6, 3, 1, grain);
+          this.px(pos.x + 2, pos.y + 8, 3, 1, grain);
+        }
+      }
+    }
+
+    // Center Carpet Rug (Tier 2+)
+    if (tier >= 2) {
+      const rugHalf = Math.min(26, Math.round((gSize * 0.36) * TILE_HALF_H));
+      const rugOrigin = this.gridToIso(gSize * 0.32, gSize * 0.32);
+      this.drawIsoDiamond(rugOrigin.x, rugOrigin.y, rugHalf, rugHalf, accent);
+      this.drawIsoDiamond(rugOrigin.x, rugOrigin.y + 2, rugHalf - 2, rugHalf - 2, shadeHex(theme, 0.85));
+    }
+
+    // Sunlight beam falling onto floor from left window during daytime!
+    if (!isNight && !state.isDeficit) {
+      const sunPos = this.gridToIso(1.2, Math.min(gSize - 2.2, 3.0));
+      this.drawIsoDiamond(sunPos.x, sunPos.y, 16, 12, 'rgba(254, 249, 195, 0.14)');
+    }
+  }
+
+  private drawBackWalls(
+    state: GameState,
+    gSize: number,
+    tier: number,
+    theme: string,
+    accent: string,
+    hour: number,
+    isNight: boolean,
+    sarprasWarning: boolean,
+  ): void {
+    const span = gSize * TILE_HALF_H;
+    const leftWall = tier === 1 ? '#b8b2a6' : tier >= 5 ? '#e8eaef' : '#ded8cc';
+    const rightWall = tier === 1 ? '#a49e93' : tier >= 5 ? '#d4d8e1' : '#cbc4b7';
+
+    for (let s = 0; s < span; s += 1) {
+      const wxL = ORIGIN_X - 2 * s - 2;
+      const baseY = ORIGIN_Y + s;
+      this.px(wxL, baseY - WALL_H, 2, WALL_H, leftWall);
+      this.px(wxL, baseY - WALL_H - 2, 2, 2, '#f1f5f9');
+      this.px(wxL, baseY - 7, 2, 7, tier === 1 ? '#6b655c' : '#6e5641');
+
+      const wxR = ORIGIN_X + 2 * s;
+      this.px(wxR, baseY - WALL_H, 2, WALL_H, rightWall);
+      this.px(wxR, baseY - WALL_H - 2, 2, 2, '#e2e8f0');
+      this.px(wxR, baseY - 7, 2, 7, tier === 1 ? '#5c564f' : '#5c4634');
+    }
+    this.px(ORIGIN_X - 1, ORIGIN_Y - WALL_H, 2, WALL_H + 1, '#94908a');
+
+    // Tier 1 cracked garage wall detail
+    if (tier === 1) {
+      this.px(ORIGIN_X - 24, ORIGIN_Y - 18, 2, 6, '#7a756c');
+      this.px(ORIGIN_X - 22, ORIGIN_Y - 14, 3, 2, '#7a756c');
+    }
+
+    // Window on Left Wall (sky changes with Day/Night cycle!)
+    const winStart = Math.min(span - 18, 16);
+    this.drawWindow(winStart, 16, hour, isNight);
+
+    // Wall AC unit on Tier 2+
+    if (tier >= 2) {
+      const acStep = Math.max(4, winStart - 10);
+      const blink = sarprasWarning && Math.floor(this.animTime * 4) % 2 === 0;
+      for (let i = 0; i < 7; i += 1) {
+        const s = acStep + i;
+        this.px(ORIGIN_X - 2 * s - 2, ORIGIN_Y + s - 43, 2, 6, '#f1f5f9');
+        this.px(ORIGIN_X - 2 * s - 2, ORIGIN_Y + s - 38, 2, 1, '#475569');
+        if (i === 1) {
+          this.px(ORIGIN_X - 2 * s - 2, ORIGIN_Y + s - 41, 2, 1, blink ? '#ef4444' : '#22c55e');
+        }
+      }
+    }
+
+    // Right Wall: Whiteboard / Company Logo Plaque + Ticking Wall Clock
+    this.drawWallPlaque(6, 14, theme, accent, state.companyLevel);
+    this.drawWallClock(Math.min(span - 8, 24), state.inGameDays);
+
+    // Tier 6: Elevator shaft doors on right wall!
+    if (tier >= 6) {
+      const elStep = span - 14;
+      for (let i = 0; i < 10; i += 1) {
+        const s = elStep + i;
+        this.px(ORIGIN_X + 2 * s, ORIGIN_Y + s - 30, 2, 29, i === 4 || i === 5 ? '#334155' : '#94a3b8');
+      }
+      this.px(ORIGIN_X + 2 * (elStep + 4), ORIGIN_Y + elStep - 31, 4, 3, '#22c55e');
+    }
+  }
+
+  private drawWindow(startStep: number, widthSteps: number, hour: number, isNight: boolean): void {
+    const winH = 20;
+    const isSunset = hour >= 16.5 && hour < 19;
+    const skyTop = isNight ? '#0f172a' : isSunset ? '#c26d4a' : '#5fa8e8';
+    const skyBot = isNight ? '#1e293b' : isSunset ? '#f5b076' : '#bae6fd';
+
+    for (let i = 0; i < widthSteps; i += 1) {
+      const s = startStep + i;
+      const wx = ORIGIN_X - 2 * s - 2;
+      const topY = ORIGIN_Y + s - 38;
+      this.px(wx, topY - 2, 2, winH + 4, '#3f4252');
+      for (let py = 0; py < winH; py += 1) {
+        let col = py < 10 ? skyTop : skyBot;
+        if (isNight && py < 8 && (i * 7 + py) % 13 === 0) {
+          col = '#f8fafc'; // twinkling stars
+        }
+        const bH = ((i * 5 + 3) % 6) + 3;
+        if (py >= winH - bH) {
+          col = isNight ? '#111827' : '#64748b';
+          if (py === winH - bH + 2 && i % 2 === 0) col = '#fde047';
+        }
+        this.px(wx, topY + py, 2, 1, col);
+      }
+      if (i === Math.floor(widthSteps / 2)) this.px(wx, topY, 2, winH, '#475569');
+    }
+  }
+
+  private drawWallPlaque(startStep: number, widthSteps: number, theme: string, accent: string, level: number): void {
+    const h = 15;
+    for (let i = 0; i < widthSteps; i += 1) {
+      const s = startStep + i;
+      const wx = ORIGIN_X + 2 * s;
+      const topY = ORIGIN_Y + s - 37;
+      this.px(wx, topY - 1, 2, h + 2, '#272a36');
+      this.px(wx, topY, 2, h, theme);
+      this.px(wx, topY + 1, 2, 2, accent);
+      if (i >= 2 && i <= widthSteps - 3 && i % 2 === 0) {
+        this.px(wx, topY + 6, 2, 2, '#f8fafc');
+      }
+      const stars = Math.min(5, Math.ceil(level / 2));
+      if (i >= 2 && i < 2 + stars * 2 && (i - 2) % 2 === 0) {
+        this.px(wx, topY + 10, 2, 2, '#fde047');
+      }
+    }
+  }
+
+  private drawWallClock(step: number, inGameDays: number): void {
+    const cx = ORIGIN_X + 2 * step + 4;
+    const cy = ORIGIN_Y + step - 30;
+    this.px(cx - 4, cy - 4, 8, 8, '#334155');
+    this.px(cx - 3, cy - 3, 6, 6, '#f8fafc');
+    const phase = Math.floor(inGameDays * 4) % 4;
+    this.px(cx, cy - 2, 1, 2, '#1e293b');
+    if (phase === 0) this.px(cx, cy, 2, 1, '#dc2626');
+    else if (phase === 1) this.px(cx, cy, 1, 2, '#dc2626');
+    else if (phase === 2) this.px(cx - 2, cy, 2, 1, '#dc2626');
+    else this.px(cx, cy - 2, 1, 2, '#dc2626');
+  }
+
+  private drawLightingAndLamps(gSize: number, tier: number, isNight: boolean, isDeficit: boolean): void {
+    // Hanging ceiling lamp fixtures
+    const lampCount = tier >= 4 ? 2 : 1;
+    const flickerOff = isDeficit && Math.floor(this.animTime * 3) % 3 === 0;
+
+    if (isNight) {
+      this.pctx.fillStyle = 'rgba(10, 16, 36, 0.34)';
+      this.pctx.fillRect(0, 0, VW, VH);
+    } else if (isDeficit) {
+      this.pctx.fillStyle = 'rgba(12, 14, 22, 0.18)';
+      this.pctx.fillRect(0, 0, VW, VH);
+    }
+
+    for (let i = 0; i < lampCount; i += 1) {
+      const lx = ORIGIN_X + (lampCount === 1 ? 0 : i === 0 ? -36 : 36);
+      const ly = ORIGIN_Y - 12 + i * 8;
+      this.px(lx, ly - 18, 1, 16, '#475569');
+      this.px(lx - 3, ly - 2, 7, 3, '#334155');
+      const lit = !flickerOff && (isNight || !isDeficit);
+      this.px(lx - 2, ly + 1, 5, 2, lit ? '#fef08a' : '#64748b');
+      if (lit && isNight) {
+        this.drawIsoDiamond(lx, ly + 22, Math.min(28, gSize * 3), Math.min(18, gSize * 2), 'rgba(254, 240, 138, 0.12)');
+      }
+    }
+  }
+
+  private drawMoneyStacks(baseX: number, baseY: number, wealthTier: number): void {
+    if (wealthTier <= 0) return;
+    if (wealthTier >= 4) {
+      this.drawIsoBox(baseX, baseY + 6, 11, 9, 3, '#a67443', '#7d542d', '#613f20');
+    }
+    const slots: ReadonlyArray<{ dx: number; dy: number; req: number; gold?: boolean }> = [
+      { dx: 0, dy: 6, req: 1 },
+      { dx: -8, dy: 10, req: 2 },
+      { dx: 8, dy: 10, req: 2 },
+      { dx: 0, dy: 14, req: 3 },
+      { dx: -13, dy: 14, req: 5 },
+      { dx: 13, dy: 14, req: 5 },
+      { dx: 0, dy: 1, req: 7 },
+      { dx: 0, dy: -3, req: 10, gold: true },
+    ];
+    for (const s of slots) {
+      if (wealthTier < s.req) continue;
+      const h = Math.min(7, 2 + (wealthTier - s.req));
+      if (s.gold) {
+        this.drawIsoBox(baseX + s.dx, baseY + s.dy - h, 4, 3, h, '#fde047', '#eab308', '#ca8a04');
+      } else {
+        this.drawIsoBox(baseX + s.dx, baseY + s.dy - h, 4, 3, h, '#4ade80', '#22c55e', '#15803d');
+        this.px(baseX + s.dx - 1, baseY + s.dy - h + 2, 3, 1, '#f8fafc');
+      }
+    }
+  }
+
+  private drawPixelParticles(): void {
+    for (const part of this.particles) {
+      const x = Math.round(part.x);
+      const y = Math.round(part.y);
+      if (part.kind === 'bill') {
+        this.px(x - 3, y - 2, 6, 4, '#15803d');
+        this.px(x - 2, y - 1, 4, 2, '#4ade80');
+      } else {
+        this.px(x - 1, y - 1, 3, 3, '#eab308');
+        this.px(x, y - 1, 1, 1, '#fef08a');
+      }
+    }
+  }
+
+  private renderFloatingTextOverlay(
+    ctx: CanvasRenderingContext2D,
+    offsetX: number,
+    offsetY: number,
+    scale: number,
+  ): void {
+    if (this.floatingTexts.length === 0) return;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const item of this.floatingTexts) {
+      const t = item.age / item.maxAge;
+      const alpha = t < 0.65 ? 1 : Math.max(0, 1 - (t - 0.65) / 0.35);
+      const sx = Math.round(offsetX + item.x * scale);
+      const sy = Math.round(offsetY + item.y * scale);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = `700 ${item.isCrit ? 15 : 13}px system-ui, -apple-system, sans-serif`;
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#111318';
+      ctx.strokeText(item.text, sx, sy);
+      ctx.fillStyle = item.isCrit ? '#fde047' : '#86efac';
+      ctx.fillText(item.text, sx, sy);
+      ctx.restore();
+    }
+  }
+
+  private renderSpriteOverflowBadge(ctx: CanvasRenderingContext2D, state: GameState): void {
+    const staffCount = getTotalStaffCount(state);
+    if (staffCount <= MAX_EMPLOYEE_SPRITES) return;
+    const text = `+${staffCount - MAX_EMPLOYEE_SPRITES} lainnya`;
+    ctx.save();
+    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    const w = ctx.measureText(text).width + 14;
+    const x = 12;
+    const y = this.view.cssHeight - 30;
+    ctx.fillStyle = 'rgba(18, 20, 26, 0.85)';
+    ctx.fillRect(x, y, Math.round(w), 20);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x + 7, y + 10);
+    ctx.restore();
+  }
+
+  // --- Low-level pixel primitives ---
 
   private px(x: number, y: number, w: number, h: number, color: string): void {
     this.pctx.fillStyle = color;
@@ -658,9 +1435,7 @@ export class OfficeRenderer {
     for (let row = 0; row < totalRows; row += 1) {
       const xL = row < ay ? tx - 2 * row - 1 : tx - 2 * ay + 2 * (row - ay) + 1;
       const xR = row < ax ? tx + 2 * row + 1 : tx + 2 * ax - 2 * (row - ax) - 1;
-      if (xR > xL) {
-        p.fillRect(xL, ty + row, xR - xL, 1);
-      }
+      if (xR > xL) p.fillRect(xL, ty + row, xR - xL, 1);
     }
   }
 
@@ -677,24 +1452,21 @@ export class OfficeRenderer {
     const tx = Math.round(topX);
     const ty = Math.round(topY);
     const height = Math.max(1, Math.round(h));
-
     this.drawIsoDiamond(tx, ty, ax, ay, topColor);
 
     this.pctx.fillStyle = leftColor;
     for (let i = 0; i < ax; i += 1) {
-      const colX = tx - 2 * ay + 2 * i + 1;
-      const colY = ty + ay + i + 1;
-      const colW = i === ax - 1 ? 1 : 2;
-      this.pctx.fillRect(colX, colY, colW, height);
+      this.pctx.fillRect(tx - 2 * ay + 2 * i + 1, ty + ay + i + 1, i === ax - 1 ? 1 : 2, height);
     }
-
     this.pctx.fillStyle = rightColor;
     for (let j = 0; j < ay; j += 1) {
       const isSeam = j === ay - 1;
-      const colX = isSeam ? tx + 2 * ax - 2 * j - 2 : tx + 2 * ax - 2 * j - 3;
-      const colY = ty + ax + j + 1;
-      const colW = isSeam ? 1 : 2;
-      this.pctx.fillRect(colX, colY, colW, height);
+      this.pctx.fillRect(
+        isSeam ? tx + 2 * ax - 2 * j - 2 : tx + 2 * ax - 2 * j - 3,
+        ty + ax + j + 1,
+        isSeam ? 1 : 2,
+        height,
+      );
     }
   }
 
@@ -708,743 +1480,5 @@ export class OfficeRenderer {
       p.fillRect(Math.round(cx - dx), Math.round(cy + ry - step), 2, 1);
       p.fillRect(Math.round(cx + dx - 1), Math.round(cy + ry - step), 2, 1);
     }
-  }
-
-  // --- Room structure ---
-
-  private drawFloorSlab(): void {
-    const slabHalf = GRID_SIZE * TILE_HALF_H; // 63
-    this.drawIsoDiamond(ORIGIN_X, ORIGIN_Y + 11, slabHalf, slabHalf, '#0c0b16');
-
-    this.drawIsoBox(ORIGIN_X, ORIGIN_Y, slabHalf, slabHalf, 8, '#4d3b2b', '#2c273b', '#201c2d');
-
-    for (let i = 0; i < slabHalf; i += 1) {
-      const lx = ORIGIN_X - 2 * slabHalf + 2 * i + 1;
-      const ly = ORIGIN_Y + slabHalf + i + 1;
-      this.px(lx, ly, 2, 1, '#584f70');
-
-      const rx = ORIGIN_X + 2 * slabHalf - 2 * i - 3;
-      const ry = ORIGIN_Y + slabHalf + i + 1;
-      this.px(rx, ry, 2, 1, '#3d3652');
-    }
-  }
-
-  private drawFloorTilesAndZones(state: GameState, theme: string, accent: string, level: number): void {
-    const sarprasLv = state.divisions.sarpras.level;
-    // Higher Sarpras level upgrades floor brightness/polish!
-    const woodA = sarprasLv >= 3 ? '#d4a373' : '#c99563';
-    const woodB = sarprasLv >= 3 ? '#c89564' : '#be8957';
-    const woodLine = '#a57245';
-    const woodLight = '#deb07e';
-
-    for (let gx = 0; gx < GRID_SIZE; gx += 1) {
-      for (let gy = 0; gy < GRID_SIZE; gy += 1) {
-        const pos = this.gridToIso(gx, gy);
-        const checker = (gx + gy) % 2 === 0;
-        this.drawIsoDiamond(pos.x, pos.y, TILE_HALF_H, TILE_HALF_H, checker ? woodA : woodB);
-        this.px(pos.x - 4, pos.y + 6, 3, 1, woodLine);
-        this.px(pos.x + 2, pos.y + 8, 3, 1, woodLine);
-        if (checker) {
-          this.px(pos.x - 1, pos.y + 4, 2, 1, woodLight);
-        }
-      }
-    }
-
-    // Subtle colored floor mats under unlocked division rooms!
-    const zoneMats: ReadonlyArray<{ id: DivisionId; gx: number; gy: number; ax: number; ay: number }> = [
-      { id: 'administrasi', gx: 0.2, gy: 1.5, ax: 12, ay: 12 },
-      { id: 'fat', gx: 0.2, gy: 3.4, ax: 12, ay: 12 },
-      { id: 'rnd', gx: 1.8, gy: 0.2, ax: 12, ay: 11 },
-      { id: 'ecommerce', gx: 0.3, gy: 5.2, ax: 12, ay: 11 },
-      { id: 'hcga', gx: 3.6, gy: 0.2, ax: 12, ay: 11 },
-      { id: 'retail_ops', gx: 3.7, gy: 6.9, ax: 12, ay: 11 },
-      { id: 'marketing', gx: 5.4, gy: 0.2, ax: 12, ay: 11 },
-      { id: 'it_system', gx: 7.0, gy: 0.4, ax: 11, ay: 11 },
-      { id: 'legal', gx: 6.5, gy: 5.1, ax: 12, ay: 12 },
-    ];
-
-    for (const mat of zoneMats) {
-      if (!state.divisions[mat.id].unlocked) continue;
-      const def = DIVISION_MAP[mat.id];
-      const pos = this.gridToIso(mat.gx, mat.gy);
-      this.drawIsoDiamond(pos.x, pos.y, mat.ax, mat.ay, `${def.warna}44`);
-      this.drawIsoDiamond(pos.x, pos.y + 2, mat.ax - 2, mat.ay - 2, `${def.warna}66`);
-    }
-
-    // Center Boss Executive Rug (3.4 x 3.4 tiles centered at gx=4.5, gy=4.5)
-    const rugBase = shadeHex(theme, 0.88);
-    const rugInner = shadeHex(theme, 1.05);
-    const rugBorder = level >= 4 ? '#f5c542' : accent;
-
-    const rugOrigin = this.gridToIso(2.8, 2.8);
-    const rugSize = Math.round(3.4 * TILE_HALF_H); // 24
-    this.drawIsoDiamond(rugOrigin.x, rugOrigin.y, rugSize, rugSize, rugBorder);
-    this.drawIsoDiamond(rugOrigin.x, rugOrigin.y + 2, rugSize - 2, rugSize - 2, rugBase);
-    this.drawIsoDiamond(rugOrigin.x, rugOrigin.y + 5, rugSize - 5, rugSize - 5, rugInner);
-  }
-
-  private drawBackWalls(
-    state: GameState,
-    theme: string,
-    accent: string,
-    level: number,
-    sarprasWarning: boolean,
-  ): void {
-    const span = GRID_SIZE * TILE_HALF_H; // 63
-
-    for (let s = 0; s < span; s += 1) {
-      const wx = ORIGIN_X - 2 * s - 2;
-      const baseY = ORIGIN_Y + s;
-      this.px(wx, baseY - WALL_H, 2, WALL_H, s % 14 === 0 ? '#dad2c4' : '#e6dfd1');
-      if (level >= 3 && s % 6 === 0) {
-        this.px(wx, baseY - WALL_H + 5, 1, WALL_H - 13, '#ddd4c4');
-      }
-      this.px(wx, baseY - WALL_H, 2, 3, '#cfc5b4');
-      this.px(wx, baseY - WALL_H - 2, 2, 2, '#f4efe6');
-      this.px(wx, baseY - 9, 2, 9, '#7a5a40');
-      this.px(wx, baseY - 9, 2, 1, '#967152');
-      this.px(wx, baseY - 1, 2, 2, '#533b28');
-    }
-
-    for (let s = 0; s < span; s += 1) {
-      const wx = ORIGIN_X + 2 * s;
-      const baseY = ORIGIN_Y + s;
-      this.px(wx, baseY - WALL_H, 2, WALL_H, s % 14 === 0 ? '#c4bcaf' : '#d2cabd');
-      if (level >= 3 && s % 6 === 0) {
-        this.px(wx, baseY - WALL_H + 5, 1, WALL_H - 13, '#c8bfb1');
-      }
-      this.px(wx, baseY - WALL_H, 2, 3, '#b8ae9f');
-      this.px(wx, baseY - WALL_H - 2, 2, 2, '#e8e2d7');
-      this.px(wx, baseY - 9, 2, 9, '#674b35');
-      this.px(wx, baseY - 9, 2, 1, '#826045');
-      this.px(wx, baseY - 1, 2, 2, '#473222');
-    }
-
-    this.px(ORIGIN_X - 1, ORIGIN_Y - WALL_H, 2, WALL_H + 1, '#a99f91');
-
-    // Left Wall decorations: Office Window, Revenue Chart, and Sarpras AC Unit!
-    this.drawLeftWallWindow(34, 20);
-    this.drawRevenuePoster(7, 11, theme, accent);
-    this.drawSarprasAcUnit(21, state.divisions.sarpras.level, sarprasWarning);
-
-    // Right Wall decorations: Company Banner & Ticking Clock
-    this.drawCompanyBanner(8, 16, theme, accent, level);
-    this.drawWallClock(30, state.inGameDays);
-  }
-
-  private drawSarprasAcUnit(startStep: number, sarprasLevel: number, warning: boolean): void {
-    // Wall-mounted pixel AC unit representing Sarpras facilities!
-    const widthSteps = 8;
-    const blinkWarn = warning && Math.floor(this.animTime * 4) % 2 === 0;
-    for (let i = 0; i < widthSteps; i += 1) {
-      const s = startStep + i;
-      const wx = ORIGIN_X - 2 * s - 2;
-      const topY = ORIGIN_Y + s - 43;
-      this.px(wx, topY, 2, 7, '#f1f5f9');
-      this.px(wx, topY + 5, 2, 2, '#94a3b8');
-      this.px(wx, topY + 4, 2, 1, '#334155');
-      if (i === 1) {
-        this.px(wx, topY + 2, 2, 1, blinkWarn ? '#ef4444' : sarprasLevel >= 2 ? '#22c55e' : '#f59e0b');
-      }
-      // Subtle cool air pixels when Sarpras is healthy & upgraded
-      if (!warning && sarprasLevel >= 2 && i % 3 === 0 && Math.floor(this.animTime * 3 + i) % 2 === 0) {
-        this.px(wx, topY + 8, 1, 2, '#bae6fd');
-      }
-    }
-  }
-
-  private drawLeftWallWindow(startStep: number, widthSteps: number): void {
-    const winH = 22;
-    const cloudOffset = Math.floor(this.animTime * 3) % (widthSteps * 2);
-
-    for (let i = 0; i < widthSteps; i += 1) {
-      const s = startStep + i;
-      const wx = ORIGIN_X - 2 * s - 2;
-      const topY = ORIGIN_Y + s - 39;
-
-      this.px(wx, topY - 2, 2, winH + 4, '#4c465e');
-      for (let py = 0; py < winH; py += 1) {
-        let col = py < 7 ? '#5fa8e8' : py < 14 ? '#86c5f4' : '#b7e1fb';
-        const bHeight = ((i * 5 + 3) % 7) + 3;
-        if (py >= winH - bHeight) {
-          col = i % 3 === 0 ? '#5c6b8a' : '#7384a6';
-          if (py === winH - bHeight + 2 && i % 2 === 0) {
-            col = '#ffe89e';
-          }
-        }
-        const cloudPos = (i * 2 + cloudOffset) % (widthSteps * 2);
-        if (py >= 4 && py <= 6 && cloudPos >= 6 && cloudPos <= 14) {
-          col = '#f4f8ff';
-        }
-        this.px(wx, topY + py, 2, 1, col);
-      }
-
-      this.px(wx, topY + winH + 1, 2, 2, '#9a93ad');
-      if (i === Math.floor(widthSteps / 2)) {
-        this.px(wx, topY, 2, winH, '#5b5570');
-      }
-      this.px(wx, topY + 11, 2, 1, '#5b5570');
-    }
-
-    const sStart = startStep;
-    const sEnd = startStep + widthSteps;
-    this.px(ORIGIN_X - 2 * sStart, ORIGIN_Y + sStart - 41, 2, winH + 4, '#363145');
-    this.px(ORIGIN_X - 2 * sEnd - 2, ORIGIN_Y + sEnd - 41, 2, winH + 4, '#363145');
-  }
-
-  private drawRevenuePoster(startStep: number, widthSteps: number, theme: string, accent: string): void {
-    const posterH = 17;
-    for (let i = 0; i < widthSteps; i += 1) {
-      const s = startStep + i;
-      const wx = ORIGIN_X - 2 * s - 2;
-      const topY = ORIGIN_Y + s - 36;
-      this.px(wx, topY - 1, 2, posterH + 2, '#3d354c');
-      this.px(wx, topY, 2, posterH, '#f6f3eb');
-      if (i >= 1 && i <= widthSteps - 2) {
-        const barH = Math.min(12, Math.max(2, widthSteps - i + 1));
-        const barCol = i <= 3 ? '#22c55e' : i <= 6 ? theme : accent;
-        this.px(wx, topY + posterH - barH - 1, 2, barH, barCol);
-      }
-    }
-  }
-
-  private drawCompanyBanner(startStep: number, widthSteps: number, theme: string, accent: string, level: number): void {
-    const bannerH = 16;
-    const darkTheme = shadeHex(theme, 0.7);
-    for (let i = 0; i < widthSteps; i += 1) {
-      const s = startStep + i;
-      const wx = ORIGIN_X + 2 * s;
-      const topY = ORIGIN_Y + s - 38;
-      this.px(wx, topY - 1, 2, bannerH + 2, '#2d273c');
-      this.px(wx, topY, 2, bannerH, i === 0 || i === widthSteps - 1 ? darkTheme : theme);
-      this.px(wx, topY + 1, 2, 2, accent);
-      if (i >= 2 && i <= widthSteps - 3 && i % 2 === 0) {
-        this.px(wx, topY + 6, 2, 2, '#ffffff');
-      }
-      const stars = Math.min(5, Math.ceil(level / 2));
-      if (i >= 2 && i < 2 + stars * 2 && (i - 2) % 2 === 0) {
-        this.px(wx, topY + 11, 2, 2, '#ffd94a');
-      }
-    }
-  }
-
-  private drawWallClock(step: number, inGameDays: number): void {
-    const cx = ORIGIN_X + 2 * step + 4;
-    const cy = ORIGIN_Y + step - 31;
-    this.px(cx - 4, cy - 5, 8, 10, '#3a344c');
-    this.px(cx - 5, cy - 3, 10, 6, '#3a344c');
-    this.px(cx - 3, cy - 4, 6, 8, '#f8f6f0');
-    this.px(cx - 4, cy - 2, 8, 4, '#f8f6f0');
-    const phase = Math.floor(inGameDays * 4) % 4;
-    this.px(cx, cy - 3, 1, 3, '#252033');
-    if (phase === 0) this.px(cx, cy, 3, 1, '#e85d4a');
-    else if (phase === 1) this.px(cx, cy, 1, 3, '#e85d4a');
-    else if (phase === 2) this.px(cx - 2, cy, 3, 1, '#e85d4a');
-    else this.px(cx, cy - 2, 1, 2, '#e85d4a');
-  }
-
-  // --- 10 Division Visual Rooms / Workstations ---
-
-  private drawDivisionAdministrasi(): void {
-    // Filing cabinet + correspondence inbox desk at back-left (gx=1.0, gy=2.2)
-    const pos = this.gridToIso(1.0, 2.2);
-    const x = pos.x;
-    const y = pos.y - 12;
-    this.drawIsoBox(x - 10, y - 6, 4, 4, 15, '#94a3b8', '#64748b', '#475569');
-    this.px(x - 8, y + 2, 3, 1, '#e2e8f0');
-    this.px(x - 8, y + 7, 3, 1, '#e2e8f0');
-    // Correspondence desk with indigo accent & document trays
-    this.drawIsoBox(x + 4, y + 4, 6, 4, 8, '#c7d2fe', '#6366f1', '#4338ca');
-    this.drawIsoBox(x + 4, y + 1, 3, 2, 2, '#f8fafc', '#cbd5e1', '#94a3b8');
-    this.px(x + 3, y + 2, 2, 1, '#ef4444'); // red stamp seal
-  }
-
-  private drawDivisionFat(): void {
-    // FAT: Accounting desk with emerald ledger monitor + steel safe (gx=1.0, gy=4.2)
-    const pos = this.gridToIso(1.0, 4.2);
-    const x = pos.x;
-    const y = pos.y - 10;
-    // Steel office safe
-    this.drawIsoBox(x - 10, y - 2, 4, 4, 11, '#64748b', '#475569', '#334155');
-    this.px(x - 9, y + 5, 3, 3, '#facc15'); // gold safe dial
-    // Accounting desk + green spreadsheet monitor
-    this.drawIsoBox(x + 3, y + 4, 6, 4, 8, '#a7f3d0', '#10b981', '#047857');
-    this.drawIsoBox(x + 2, y - 1, 2, 3, 5, '#334155', '#1e293b', '#0f172a');
-    this.px(x + 1, y + 2, 3, 3, '#4ade80');
-  }
-
-  private drawDivisionRnd(): void {
-    // R&D: Purple lab bench + glowing cyan test monitor & prototype tube (gx=2.6, gy=1.0)
-    const pos = this.gridToIso(2.6, 1.0);
-    const x = pos.x;
-    const y = pos.y - 11;
-    this.drawIsoBox(x, y + 2, 7, 4, 9, '#ddd6fe', '#8b5cf6', '#6d28d9');
-    // Glowing lab terminal
-    this.drawIsoBox(x - 2, y - 3, 2, 3, 6, '#475569', '#334155', '#1e293b');
-    const pulse = Math.floor(this.animTime * 4) % 2 === 0;
-    this.px(x - 3, y, 3, 3, pulse ? '#22d3ee' : '#a855f7');
-    // Prototype glowing beaker
-    this.px(x + 6, y + 2, 3, 5, '#06b6d4');
-    this.px(x + 7, y, 1, 2, pulse ? '#cffafe' : '#67e8f9');
-  }
-
-  private drawDivisionEcommerce(): void {
-    // E-Commerce: Orange packing table & express parcels (gx=1.0, gy=5.9)
-    const pos = this.gridToIso(1.0, 5.9);
-    const x = pos.x;
-    const y = pos.y - 10;
-    this.drawIsoBox(x, y + 2, 6, 4, 8, '#fed7aa', '#f97316', '#c2410c');
-    // Mini parcel box ready to ship
-    this.drawIsoBox(x - 3, y - 1, 3, 3, 4, '#eab308', '#ca8a04', '#a16207');
-    // Order screen
-    this.px(x + 4, y, 4, 4, '#0f172a');
-    this.px(x + 5, y + 1, 2, 2, '#fb923c');
-  }
-
-  private drawDivisionHcga(warning: boolean): void {
-    // HCGA: HR lounge, water dispenser & whiteboard (gx=4.3, gy=1.0)
-    const pos = this.gridToIso(4.3, 1.0);
-    const x = pos.x;
-    const y = pos.y - 11;
-    // Water dispenser
-    this.drawIsoBox(x - 10, y - 2, 3, 3, 11, '#e2e8f0', '#cbd5e1', '#94a3b8');
-    this.drawIsoBox(x - 10, y - 8, 2, 2, 6, '#7dd3fc', '#38bdf8', '#0284c7');
-    // Pink HR meeting table & chairs
-    this.drawIsoBox(x + 4, y + 3, 6, 4, 7, '#fbcfe8', '#ec4899', '#be185d');
-    if (warning && Math.floor(this.animTime * 4) % 2 === 0) {
-      this.px(x + 3, y - 4, 3, 5, '#ef4444');
-      this.px(x + 4, y + 2, 1, 1, '#fef08a');
-    }
-  }
-
-  private drawDivisionRetailOps(): void {
-    // Retail / Operasional Toko: Display rack & POS counter at front-center (gx=4.4, gy=7.6)
-    const pos = this.gridToIso(4.4, 7.6);
-    const x = pos.x;
-    const y = pos.y - 10;
-    // Red POS counter
-    this.drawIsoBox(x, y + 2, 7, 4, 8, '#fecaca', '#ef4444', '#b91c1c');
-    // Cash register & colorful display merchandise
-    this.drawIsoBox(x - 4, y - 1, 3, 2, 4, '#334155', '#1e293b', '#0f172a');
-    this.px(x - 5, y + 1, 2, 1, '#4ade80');
-    this.px(x + 4, y + 3, 2, 3, '#facc15');
-    this.px(x + 7, y + 4, 2, 3, '#38bdf8');
-  }
-
-  private drawDivisionMarketing(): void {
-    // Marketing & Branding: Creative board & gold studio desk (gx=6.1, gy=1.0)
-    const pos = this.gridToIso(6.1, 1.0);
-    const x = pos.x;
-    const y = pos.y - 11;
-    // Studio desk
-    this.drawIsoBox(x, y + 3, 6, 4, 8, '#fef08a', '#eab308', '#a16207');
-    // Tall campaign easel/board behind desk
-    this.px(x + 4, y - 10, 8, 10, '#334155');
-    this.px(x + 5, y - 9, 6, 8, '#f8fafc');
-    this.px(x + 6, y - 7, 4, 2, '#ec4899');
-    this.px(x + 6, y - 4, 3, 2, '#3b82f6');
-  }
-
-  private drawDivisionItSystem(): void {
-    // IT & Sistem: Tall blinking server racks (gx=7.6, gy=1.3)
-    const pos = this.gridToIso(7.6, 1.3);
-    const x = pos.x;
-    const y = pos.y - 20;
-    this.drawIsoBox(x, y, 5, 4, 22, '#334155', '#1e293b', '#0f172a');
-    // Blinking cyan/green server LED rows!
-    const tick = Math.floor(this.animTime * 5);
-    for (let row = 0; row < 5; row += 1) {
-      const ly = y + 9 + row * 3;
-      this.px(x - 6, ly, 5, 1, '#475569');
-      const ledOn = (tick + row) % 3 !== 0;
-      this.px(x - 5, ly, 1, 1, ledOn ? '#22d3ee' : '#0e7490');
-      this.px(x - 3, ly, 1, 1, (tick + row * 2) % 2 === 0 ? '#4ade80' : '#166534');
-    }
-  }
-
-  private drawDivisionLegal(): void {
-    // Legal & Kepatuhan: Executive mahogany contract desk & law shelf (gx=7.2, gy=5.8)
-    const pos = this.gridToIso(7.2, 5.8);
-    const x = pos.x;
-    const y = pos.y - 11;
-    // Law shelf
-    this.drawIsoBox(x + 6, y - 8, 4, 3, 15, '#78350f', '#5c280b', '#451a03');
-    this.px(x + 3, y - 1, 4, 2, '#facc15');
-    this.px(x + 3, y + 3, 4, 2, '#cbd5e1');
-    // Slate/mahogany contract desk + golden scales accent
-    this.drawIsoBox(x - 4, y + 3, 6, 4, 8, '#cbd5e1', '#64748b', '#334155');
-    this.px(x - 4, y + 1, 3, 3, '#facc15');
-  }
-
-  // --- Tiny Walking Pixel Employees ---
-
-  private drawWalkingEmployee(w: WalkingEmployee): void {
-    const pos = this.gridToIso(w.gx, w.gy);
-    const x = pos.x;
-    const y = pos.y;
-    const isMoving = w.pauseTimer <= 0;
-    const stepFrame = isMoving ? Math.floor(w.walkPhase) % 2 : 0;
-
-    // Tiny shadow on floor
-    this.px(x - 2, y + 5, 5, 2, '#00000033');
-
-    // 2-frame walking legs
-    if (stepFrame === 0) {
-      this.px(x - 2, y + 2, 2, 4, '#1e293b');
-      this.px(x + 1, y + 3, 2, 3, '#334155');
-    } else {
-      this.px(x - 2, y + 3, 2, 3, '#334155');
-      this.px(x + 1, y + 2, 2, 4, '#1e293b');
-    }
-
-    // Shirt / Torso colored by division
-    const bob = stepFrame === 1 ? -1 : 0;
-    this.px(x - 2, y - 3 + bob, 5, 5, w.shirtColor);
-    this.px(x + 1, y - 3 + bob, 2, 5, shadeHex(w.shirtColor, 0.78));
-
-    // Tiny document folder in hand
-    if (w.hasFolder) {
-      this.px(x - 4, y - 1 + bob, 2, 3, '#f8fafc');
-    }
-
-    // Head & Hair
-    this.px(x - 2, y - 7 + bob, 5, 4, '#f4c69e');
-    this.px(x - 2, y - 9 + bob, 5, 2, w.hairColor);
-    this.px(x - 1, y - 5 + bob, 1, 1, '#1a1523');
-    this.px(x + 1, y - 5 + bob, 1, 1, '#1a1523');
-  }
-
-  // --- Plants, Boss Workstation, Boxes, Growing Money Stacks ---
-
-  private drawPlant(x: number, y: number, variant: number): void {
-    const sway = Math.sin(this.animTime * 1.8 + variant * 2) > 0.65 ? 1 : 0;
-    this.drawIsoDiamond(x, y + 8, 5, 5, '#00000028');
-    this.drawIsoBox(x, y, 4, 4, 8, '#6b4226', '#c8643c', '#9e4726');
-    this.drawIsoBox(x, y - 1, 4, 4, 2, '#7d4d2c', '#df794f', '#b55632');
-    this.px(x - 1, y - 6, 2, 8, '#1e6b3a');
-    this.px(x - 6 + sway, y - 8, 5, 3, '#228b45');
-    this.px(x + 1 + sway, y - 9, 6, 3, '#2da854');
-    this.px(x - 4 + sway, y - 12, 4, 4, '#36c263');
-    this.px(x + sway, y - 14, 4, 5, '#4ade80');
-    this.px(x - 7, y - 4, 4, 3, '#1f7a3f');
-    this.px(x + 3, y - 5, 5, 3, '#26944b');
-    this.px(x + 1 + sway, y - 13, 2, 1, '#86efac');
-    this.px(x - 4 + sway, y - 11, 2, 1, '#86efac');
-  }
-
-  private drawBossWorkstation(
-    cx: number,
-    cy: number,
-    theme: string,
-    accent: string,
-    level: number,
-    isStarted: boolean,
-  ): void {
-    const frame = this.typingFrame;
-    const isBurst = this.burstTimer > 0;
-
-    this.drawIsoDiamond(cx + 2, cy - 12, 18, 13, '#00000028');
-
-    // Boss Swivel Chair
-    const chairX = cx + 12;
-    const chairY = cy - 22;
-    this.px(chairX - 1, chairY + 13, 3, 5, '#2b2838');
-    this.px(chairX - 4, chairY + 17, 9, 2, '#201d2b');
-    const chairCol = level >= 4 ? '#7c2d12' : '#333047';
-    this.drawIsoBox(chairX, chairY + 5, 5, 5, 4, shadeHex(chairCol, 1.15), chairCol, shadeHex(chairCol, 0.78));
-    this.drawIsoBox(chairX + 4, chairY - 7, 2, 5, 13, shadeHex(chairCol, 1.2), chairCol, shadeHex(chairCol, 0.75));
-
-    // Boss Character (2-frame typing animation)
-    const bx = cx + 9;
-    const by = cy - 21 + (frame === 1 && isBurst ? 1 : 0);
-
-    this.px(bx - 4, by + 11, 7, 5, '#25293d');
-    const suitMain = shadeHex(theme, 0.85);
-    const suitShadow = shadeHex(theme, 0.62);
-    this.px(bx - 5, by + 2, 10, 10, suitMain);
-    this.px(bx + 2, by + 2, 3, 10, suitShadow);
-    this.px(bx - 2, by + 2, 4, 3, '#f8fafc');
-    this.px(bx - 1, by + 4, 2, 5, accent);
-    this.px(bx - 4, by - 7, 8, 9, '#f4c69e');
-    this.px(bx + 2, by - 6, 2, 7, '#dba67d');
-    this.px(bx - 5, by - 9, 10, 4, '#241b29');
-    this.px(bx + 3, by - 7, 2, 4, '#241b29');
-    this.px(bx - 3, by - 9, 4, 1, '#473952');
-    this.px(bx - 3, by - 3, 1, 2, '#1a1523');
-    this.px(bx, by - 3, 1, 2, '#1a1523');
-    if (isBurst) {
-      this.px(bx - 2, by, 3, 1, '#c2410c');
-    } else {
-      this.px(bx - 2, by, 2, 1, '#b57b5b');
-    }
-
-    if (frame === 0) {
-      this.px(bx - 8, by + 5, 4, 3, suitMain);
-      this.px(bx - 10, by + 6, 3, 2, '#f4c69e');
-      this.px(bx - 4, by + 8, 4, 3, suitShadow);
-      this.px(bx - 6, by + 10, 3, 2, '#f4c69e');
-    } else {
-      this.px(bx - 8, by + 7, 4, 3, suitMain);
-      this.px(bx - 10, by + 9, 3, 2, '#f4c69e');
-      this.px(bx - 4, by + 6, 4, 3, suitShadow);
-      this.px(bx - 6, by + 7, 3, 2, '#f4c69e');
-    }
-
-    // Boss Executive Desk
-    const deskTop = level >= 4 ? '#9c5a34' : '#c4834b';
-    const deskLeft = level >= 4 ? '#754022' : '#965e32';
-    const deskRight = level >= 4 ? '#592e16' : '#784823';
-    const deskX = cx - 3;
-    const deskY = cy - 16;
-
-    this.drawIsoBox(deskX, deskY + 6, 4, 6, 10, deskTop, deskLeft, deskRight);
-    this.drawIsoBox(deskX + 18, deskY + 15, 4, 6, 10, deskTop, deskLeft, deskRight);
-    this.px(deskX - 8, deskY + 16, 3, 1, '#f5c542');
-    this.px(deskX - 8, deskY + 20, 3, 1, '#f5c542');
-    this.px(deskX + 10, deskY + 25, 3, 1, '#f5c542');
-    this.px(deskX + 10, deskY + 29, 3, 1, '#f5c542');
-
-    this.drawIsoBox(deskX, deskY, 15, 8, 4, deskTop, deskLeft, deskRight);
-    if (level >= 3) {
-      this.drawIsoDiamond(deskX, deskY + 1, 13, 6, shadeHex(deskTop, 1.08));
-    }
-
-    this.drawIsoDiamond(deskX + 4, deskY + 7, 4, 2, '#2d3345');
-    this.px(deskX + 3, deskY + 9, 4, 1, frame === 0 ? '#94a3b8' : '#cbd5e1');
-
-    this.drawIsoDiamond(deskX + 11, deskY + 11, 2, 2, '#1e293b');
-    this.px(deskX + 10, deskY + 12, 2, 2, '#e2e8f0');
-
-    this.drawIsoBox(deskX + 17, deskY + 12, 4, 3, 2, '#f8fafc', '#cbd5e1', '#94a3b8');
-    this.px(deskX + 15, deskY + 14, 3, 1, theme);
-
-    this.drawIsoBox(deskX + 20, deskY + 13, 2, 2, 3, '#4a2b18', '#f8fafc', '#cbd5e1');
-    const steamTick = Math.floor(this.animTime * 4) % 3;
-    this.px(deskX + 20 + (steamTick === 1 ? 1 : 0), deskY + 9 - steamTick, 1, 2, '#ffffffaa');
-
-    // Boss hands visibly tapping on keyboard (2-frame animation)
-    if (frame === 0) {
-      this.px(deskX + 2, deskY + 6, 3, 2, '#f4c69e');
-      this.px(deskX + 6, deskY + 9, 3, 2, '#f4c69e');
-    } else {
-      this.px(deskX + 2, deskY + 8, 3, 2, '#f4c69e');
-      this.px(deskX + 6, deskY + 7, 3, 2, '#f4c69e');
-    }
-
-    // Computer Monitor
-    const monX = deskX - 2;
-    const monY = deskY - 2;
-    this.px(monX + 1, monY + 10, 3, 3, '#334155');
-    this.drawIsoDiamond(monX + 2, monY + 12, 3, 2, '#475569');
-    this.drawIsoBox(monX, monY, 3, 6, 9, '#475569', '#334155', '#1e293b');
-
-    const screenBright = isBurst ? '#4ade80' : isStarted ? '#38bdf8' : '#94a3b8';
-    const screenGlow = isBurst ? '#bbf7d0' : '#bae6fd';
-    for (let j = 0; j < 5; j += 1) {
-      const sx = monX + 3 - 2 * j;
-      const sy = monY + 4 + j;
-      this.px(sx, sy, 2, 6, screenBright);
-      if ((j + frame) % 2 === 0) {
-        this.px(sx, sy + 2, 2, 1, screenGlow);
-      }
-      if (j === 2 && isBurst) {
-        this.px(sx, sy + 4, 2, 1, '#fef08a');
-      }
-    }
-  }
-
-  private drawCardboardBoxes(x: number, y: number, level: number): void {
-    this.drawIsoDiamond(x, y + 11, 11, 8, '#00000024');
-    this.drawIsoBox(x - 4, y - 2, 6, 5, 9, '#d6a46c', '#b88248', '#966533');
-    this.px(x - 6, y + 2, 5, 1, '#e8cfa5');
-    this.px(x - 5, y + 3, 4, 1, '#e8cfa5');
-    this.px(x - 10, y + 6, 3, 2, '#f8fafc');
-
-    this.drawIsoBox(x + 9, y + 5, 5, 4, 7, '#cfa06b', '#b07b43', '#8c5e2e');
-    this.px(x + 7, y + 8, 4, 1, '#e8cfa5');
-
-    this.drawIsoBox(x - 3, y - 10, 4, 4, 7, '#dfb17a', '#be8950', '#9c6b38');
-    this.px(x - 4, y - 7, 3, 1, '#f0dbb6');
-
-    if (level >= 2) {
-      this.drawIsoBox(x - 15, y + 4, 4, 4, 6, '#c7945c', '#a8753e', '#85592b');
-    }
-  }
-
-  private drawMoneyStacks(wealthTier: number): void {
-    const baseX = 198;
-    const baseY = 124;
-
-    if (wealthTier <= 0) {
-      this.drawIsoDiamond(baseX, baseY + 6, 8, 8, '#00000018');
-      return;
-    }
-
-    if (wealthTier >= 4) {
-      this.drawIsoBox(baseX, baseY + 6, 13, 11, 3, '#a67443', '#7d542d', '#613f20');
-    }
-
-    const slots: ReadonlyArray<{ dx: number; dy: number; tierReq: number; maxH: number; gold?: boolean }> = [
-      { dx: 0, dy: 8, tierReq: 1, maxH: 4 },
-      { dx: -9, dy: 12, tierReq: 2, maxH: 5 },
-      { dx: 9, dy: 12, tierReq: 2, maxH: 5 },
-      { dx: 0, dy: 16, tierReq: 3, maxH: 6 },
-      { dx: -15, dy: 16, tierReq: 4, maxH: 6 },
-      { dx: 15, dy: 16, tierReq: 5, maxH: 7 },
-      { dx: -8, dy: 20, tierReq: 5, maxH: 7 },
-      { dx: 8, dy: 20, tierReq: 6, maxH: 8 },
-      { dx: 0, dy: 23, tierReq: 7, maxH: 8 },
-      { dx: 0, dy: 3, tierReq: 6, maxH: 7 },
-      { dx: -8, dy: 7, tierReq: 8, maxH: 8 },
-      { dx: 8, dy: 7, tierReq: 9, maxH: 8 },
-      { dx: 0, dy: -2, tierReq: 10, maxH: 6, gold: true },
-      { dx: -6, dy: 1, tierReq: 12, maxH: 5, gold: true },
-      { dx: 6, dy: 1, tierReq: 14, maxH: 5, gold: true },
-    ];
-
-    for (let i = 0; i < slots.length; i += 1) {
-      const slot = slots[i];
-      if (!slot || wealthTier < slot.tierReq) {
-        continue;
-      }
-      const extraH = Math.min(slot.maxH, 2 + (wealthTier - slot.tierReq));
-      const sx = baseX + slot.dx;
-      const sy = baseY + slot.dy - extraH;
-
-      if (slot.gold) {
-        this.drawIsoBox(sx, sy, 4, 3, extraH, '#fde047', '#eab308', '#ca8a04');
-        this.px(sx - 1, sy + 2, 2, 1, '#fef9c3');
-      } else {
-        const isHighBill = wealthTier >= 8 && i % 3 === 0;
-        const topC = isHighBill ? '#f87171' : '#4ade80';
-        const leftC = isHighBill ? '#dc2626' : '#22c55e';
-        const rightC = isHighBill ? '#991b1b' : '#15803d';
-        this.drawIsoBox(sx, sy, 4, 3, extraH, topC, leftC, rightC);
-        this.px(sx - 1, sy + 2, 3, 1, '#f8fafc');
-        this.px(sx - 1, sy + 4, 2, Math.max(1, extraH - 1), '#e2e8f0');
-      }
-    }
-
-    if (wealthTier >= 3) {
-      const glintCount = Math.min(5, Math.floor(wealthTier / 3) + 1);
-      for (let g = 0; g < glintCount; g += 1) {
-        const phase = (this.animTime * 2.5 + g * 1.3) % 3;
-        if (phase < 0.7) {
-          const gx = baseX - 12 + ((g * 9) % 24);
-          const gy = baseY + 2 + ((g * 7) % 15) - Math.min(8, wealthTier);
-          this.px(gx, gy - 1, 1, 3, '#fef08a');
-          this.px(gx - 1, gy, 3, 1, '#ffffff');
-        }
-      }
-    }
-  }
-
-  private drawPixelParticles(): void {
-    for (const part of this.particles) {
-      const alpha = 1 - part.age / part.maxAge;
-      if (alpha <= 0.05) continue;
-
-      const x = Math.round(part.x);
-      const y = Math.round(part.y);
-
-      if (part.kind === 'bill') {
-        this.px(x - 3, y - 2, 6, 4, '#15803d');
-        this.px(x - 2, y - 1, 4, 2, '#4ade80');
-        this.px(x - 1, y - 1, 2, 2, '#f8fafc');
-      } else if (part.kind === 'coin') {
-        this.px(x - 1, y - 2, 3, 4, '#ca8a04');
-        this.px(x - 2, y - 1, 5, 2, '#facc15');
-        this.px(x - 1, y - 1, 2, 1, '#fef9c3');
-      } else {
-        this.px(x, y - 2, 1, 5, '#fef08a');
-        this.px(x - 2, y, 5, 1, '#ffffff');
-      }
-    }
-  }
-
-  private renderFloatingTextOverlay(ctx: CanvasRenderingContext2D): void {
-    if (this.floatingTexts.length === 0) {
-      return;
-    }
-    const { offsetX, offsetY, scale } = this.view;
-
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
-    for (const item of this.floatingTexts) {
-      const t = item.age / item.maxAge;
-      const alpha = t < 0.7 ? 1 : Math.max(0, 1 - (t - 0.7) / 0.3);
-      const sx = offsetX + item.x * scale;
-      const sy = offsetY + item.y * scale;
-      const fontSize = Math.max(12, Math.min(20, Math.round((item.isCrit ? 15 : 13) * Math.sqrt(scale * 0.6))));
-
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.font = `900 ${fontSize}px "Cascadia Mono", "Consolas", "Courier New", monospace`;
-      ctx.lineWidth = 4;
-      ctx.strokeStyle = '#110e1f';
-      ctx.strokeText(item.text, sx, sy);
-
-      ctx.fillStyle = item.isCrit ? '#fde047' : '#6ee7b7';
-      ctx.fillText(item.text, sx, sy);
-      ctx.restore();
-    }
-  }
-
-  private renderTapHintOverlay(ctx: CanvasRenderingContext2D, theme: string): void {
-    const { offsetX, offsetY, scale } = this.view;
-    const bob = Math.sin(this.animTime * 5) * 4;
-    const sx = offsetX + this.bossDeskCenter.x * scale;
-    const sy = offsetY + (this.bossDeskCenter.y - 46) * scale + bob;
-
-    const text = 'TAP MEJA BOS!';
-    ctx.save();
-    ctx.font = '800 11px "Cascadia Mono", "Consolas", monospace';
-    const textW = ctx.measureText(text).width;
-    const boxW = textW + 16;
-    const boxH = 22;
-
-    ctx.fillStyle = '#121022ee';
-    ctx.fillRect(Math.round(sx - boxW / 2), Math.round(sy - boxH / 2), Math.round(boxW), boxH);
-    ctx.strokeStyle = theme;
-    ctx.lineWidth = 2;
-    ctx.strokeRect(Math.round(sx - boxW / 2), Math.round(sy - boxH / 2), Math.round(boxW), boxH);
-
-    ctx.fillStyle = '#fef08a';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, sx, sy + 1);
-    ctx.restore();
-  }
-
-  private renderStatusAlertOverlay(ctx: CanvasRenderingContext2D, state: GameState): void {
-    const metrics = getDivisionMetrics(state);
-    const alerts: string[] = [];
-    if (state.isDeficit) alerts.push('⚠️ DEFISIT KAS');
-    if (metrics.sarprasWarning) alerts.push('🏗️ SARPRAS PENUH');
-    if (metrics.hcgaWarning) alerts.push('🤝 HCGA RENDAH');
-
-    if (alerts.length === 0) return;
-
-    const text = alerts.join('  •  ');
-    const sx = this.view.cssWidth / 2;
-    const sy = this.view.cssHeight - 16;
-
-    ctx.save();
-    ctx.font = '800 11px "Cascadia Mono", "Consolas", monospace';
-    const boxW = ctx.measureText(text).width + 16;
-    const boxH = 20;
-
-    ctx.fillStyle = 'rgba(127, 29, 29, 0.92)';
-    ctx.fillRect(Math.round(sx - boxW / 2), Math.round(sy - boxH / 2), Math.round(boxW), boxH);
-    ctx.strokeStyle = '#f87171';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(Math.round(sx - boxW / 2), Math.round(sy - boxH / 2), Math.round(boxW), boxH);
-
-    ctx.fillStyle = '#fef2f2';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, sx, sy + 0.5);
-    ctx.restore();
   }
 }

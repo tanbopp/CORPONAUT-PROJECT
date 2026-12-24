@@ -5,6 +5,7 @@ import {
   BASE_CLICK_EARNING,
   BASE_OPEX_LEAKAGE_RATE,
   CATEGORY_MAP,
+  COMPANY_LEVEL_THRESHOLDS,
   COST_GROWTH,
   DIVISIONS,
   DIVISION_MAP,
@@ -13,8 +14,10 @@ import {
   LEGAL_AUDIT_INTERVAL_DAYS,
   MAX_OFFLINE_SECONDS,
   MONTH_NAMES_ID,
+  OFFICE_TIERS,
   REP_BONUS_PER_POINT,
   RND_PRODUCTS,
+  UNEXPECTED_COST_INTERVAL_DAYS,
   UPGRADES,
   type AchievementDef,
   type BusinessCategory,
@@ -22,9 +25,18 @@ import {
   type DivisionId,
   type GeneratorDef,
   type GeneratorId,
+  type HrEventDef,
+  type OfficeTierDef,
   type RndProductDef,
   type UpgradeDef,
 } from './data';
+import {
+  getGeneratorHrMetrics,
+  getGeneratorTotalSalaryPerDay,
+  getTotalGeneratorSalariesPerDay,
+  getTotalHrDailyCost,
+  stepHr,
+} from './hr';
 import { safeDecimal, type GameState } from './state';
 
 export const ZERO = new Decimal(0);
@@ -114,11 +126,19 @@ export interface DivisionEconomyMetrics {
 export interface IncomeStatement {
   grossPerDay: Decimal;
   baseOpexPerDay: Decimal;
+  salaryPerDay: Decimal;
   leakagePerDay: Decimal;
   totalOpexPerDay: Decimal;
   netPerDay: Decimal;
   isNetNegative: boolean;
   marginPct: number;
+}
+
+export interface GeneratorProfitSummary {
+  grossPerDay: Decimal;
+  salaryPerDay: Decimal;
+  netAbsPerDay: Decimal;
+  isLoss: boolean;
 }
 
 export function clampDecimal(value: Decimal): Decimal {
@@ -190,6 +210,25 @@ export function getReputationMultiplier(reputation: number): number {
   return 1 + safeRep * REP_BONUS_PER_POINT;
 }
 
+export function getOfficeTierDef(sarprasLevel: number): OfficeTierDef {
+  const safeLv = Math.max(1, Math.floor(sarprasLevel));
+  const idx = Math.min(OFFICE_TIERS.length - 1, safeLv - 1);
+  return OFFICE_TIERS[idx] ?? OFFICE_TIERS[0]!;
+}
+
+export function getMarketDemandMultiplier(inGameDays: number): number {
+  const d = Number.isFinite(inGameDays) && inGameDays >= 0 ? inGameDays : 0;
+  // Realistic market cycle between 0.82x (lesu) and 1.18x (ramai)
+  const wave = 1 + 0.12 * Math.sin(d / 20) + 0.06 * Math.cos(d / 8);
+  return Math.max(0.82, Math.min(1.18, wave));
+}
+
+export function getMarketDemandLabel(mult: number): 'Ramai' | 'Normal' | 'Lesu' {
+  if (mult >= 1.07) return 'Ramai';
+  if (mult <= 0.93) return 'Lesu';
+  return 'Normal';
+}
+
 export function getDivisionMetrics(state: GameState): DivisionEconomyMetrics {
   const totalGeneratorStaff = getGeneratorStaffCount(state);
   const totalDivisionStaff = getDivisionStaffCount(state);
@@ -206,9 +245,11 @@ export function getDivisionMetrics(state: GameState): DivisionEconomyMetrics {
   const it = state.divisions.it_system;
   const legal = state.divisions.legal;
 
-  // 1. Sarpras: capacity vs total employees
+  // 1. Sarpras: 6 distinct office tiers + extra scaling above tier 6
   const sarprasLevel = Math.max(1, sarpras.level);
-  const sarprasCapacity = sarprasLevel * 10 + sarpras.staff * 4;
+  const tierDef = getOfficeTierDef(sarprasLevel);
+  const extraTiers = Math.max(0, sarprasLevel - OFFICE_TIERS.length);
+  const sarprasCapacity = tierDef.baseCapacity + extraTiers * 40 + sarpras.staff * 3;
   const sarprasOverload = Math.max(0, totalEmployees - sarprasCapacity);
   const sarprasWarning = sarprasOverload > 0;
   const sarprasMultiplier = sarprasWarning
@@ -379,6 +420,7 @@ export function getGeneratorUnitCps(state: GameState, genId: GeneratorId): Decim
   const globalUpgMult = getUpgradeMultiplierForTarget(state, 'all');
   const repMult = getReputationMultiplier(state.reputation);
   const divMetrics = getDivisionMetrics(state);
+  const hrMetrics = getGeneratorHrMetrics(state, genId);
 
   const unit = new Decimal(def.baseCps)
     .mul(catCpsMult)
@@ -386,17 +428,30 @@ export function getGeneratorUnitCps(state: GameState, genId: GeneratorId): Decim
     .mul(specificUpgMult)
     .mul(globalUpgMult)
     .mul(repMult)
-    .mul(divMetrics.globalIncomeMult);
+    .mul(divMetrics.globalIncomeMult)
+    .mul(hrMetrics.unitProductivity)
+    .mul(getMarketDemandMultiplier(state.inGameDays));
 
   return clampDecimal(unit);
 }
 
 export function getGeneratorTotalCps(state: GameState, genId: GeneratorId): Decimal {
-  const owned = Math.max(0, state.generators[genId]);
-  if (owned === 0) {
+  const hrMetrics = getGeneratorHrMetrics(state, genId);
+  if (hrMetrics.owned === 0) {
     return ZERO;
   }
-  return clampDecimal(getGeneratorUnitCps(state, genId).mul(owned));
+  // Effective headcount includes 5x output for Karyawan Bintang!
+  return clampDecimal(getGeneratorUnitCps(state, genId).mul(hrMetrics.effectiveHeadcount));
+}
+
+export function getGeneratorProfitSummary(state: GameState, genId: GeneratorId): GeneratorProfitSummary {
+  const grossPerDay = getGeneratorTotalCps(state, genId);
+  const salaryPerDay = getGeneratorTotalSalaryPerDay(state, genId);
+  const isLoss = salaryPerDay.gt(grossPerDay);
+  const netAbsPerDay = isLoss
+    ? clampDecimal(salaryPerDay.sub(grossPerDay))
+    : clampDecimal(grossPerDay.sub(salaryPerDay));
+  return { grossPerDay, salaryPerDay, netAbsPerDay, isLoss };
 }
 
 export function getTotalCps(state: GameState): Decimal {
@@ -412,8 +467,19 @@ export function getDivisionBaseOpexPerDay(state: GameState, divId: DivisionId): 
   if (!ds.unlocked || ds.level <= 0) {
     return ZERO;
   }
+  if (divId === 'sarpras') {
+    // Tier 1 starter garage only charges utility once company hires staff or expands
+    if (ds.level === 1 && ds.staff === 0 && getGeneratorStaffCount(state) === 0) {
+      return ZERO;
+    }
+    const tierDef = getOfficeTierDef(ds.level);
+    const extraTiers = Math.max(0, ds.level - OFFICE_TIERS.length);
+    const rentCost = new Decimal(tierDef.dailyRentAndUtility).mul(Decimal.pow(3, extraTiers));
+    const staffCost = rentCost.mul(0.18).mul(Math.max(0, ds.staff));
+    return clampDecimal(rentCost.add(staffCost));
+  }
   const def = DIVISION_MAP[divId];
-  const levelCost = new Decimal(def.baseOpexPerDay).mul(Decimal.pow(1.35, Math.max(0, ds.level - 1)));
+  const levelCost = new Decimal(def.baseOpexPerDay).mul(Decimal.pow(1.45, Math.max(0, ds.level - 1)));
   const staffCost = new Decimal(def.baseOpexPerDay).mul(0.35).mul(Math.max(0, ds.staff));
   return clampDecimal(levelCost.add(staffCost));
 }
@@ -436,19 +502,20 @@ export function getTotalBaseOpexPerDay(state: GameState): Decimal {
 }
 
 export function getTotalDailyOpex(state: GameState): Decimal {
-  const base = getTotalBaseOpexPerDay(state);
-  if (base.lte(0)) {
-    return ZERO;
-  }
+  const baseDivOpex = getTotalBaseOpexPerDay(state);
   const metrics = getDivisionMetrics(state);
-  return clampDecimal(base.mul(1 + metrics.opexLeakageRate));
+  const divWithLeakage = baseDivOpex.gt(0) ? baseDivOpex.mul(1 + metrics.opexLeakageRate) : ZERO;
+  const hrDailyCost = getTotalHrDailyCost(state);
+  return clampDecimal(divWithLeakage.add(hrDailyCost));
 }
 
 export function getIncomeStatement(state: GameState): IncomeStatement {
   const grossPerDay = getTotalCps(state);
   const baseOpexPerDay = getTotalBaseOpexPerDay(state);
+  const salaryPerDay = getTotalGeneratorSalariesPerDay(state);
   const totalOpexPerDay = getTotalDailyOpex(state);
-  const leakagePerDay = clampDecimal(totalOpexPerDay.sub(baseOpexPerDay));
+  const metrics = getDivisionMetrics(state);
+  const leakagePerDay = baseOpexPerDay.gt(0) ? clampDecimal(baseOpexPerDay.mul(metrics.opexLeakageRate)) : ZERO;
   const isNetNegative = totalOpexPerDay.gt(grossPerDay);
   const netPerDay = isNetNegative
     ? clampDecimal(totalOpexPerDay.sub(grossPerDay))
@@ -465,6 +532,7 @@ export function getIncomeStatement(state: GameState): IncomeStatement {
   return {
     grossPerDay,
     baseOpexPerDay,
+    salaryPerDay,
     leakagePerDay,
     totalOpexPerDay,
     netPerDay,
@@ -485,6 +553,15 @@ export function getNetCpsClamped(state: GameState): Decimal {
 export function getDivisionUpgradeCost(state: GameState, divId: DivisionId): Decimal {
   const def = DIVISION_MAP[divId];
   const ds = state.divisions[divId];
+  if (divId === 'sarpras') {
+    const nextTier = Math.max(1, ds.level) + 1;
+    if (nextTier <= OFFICE_TIERS.length) {
+      return clampDecimal(new Decimal(OFFICE_TIERS[nextTier - 1]!.upgradeCost));
+    }
+    const extra = nextTier - OFFICE_TIERS.length;
+    const lastCost = OFFICE_TIERS[OFFICE_TIERS.length - 1]!.upgradeCost;
+    return clampDecimal(new Decimal(lastCost).mul(Decimal.pow(6, extra)).ceil());
+  }
   const levelOffset = Math.max(0, ds.level - 1);
   return clampDecimal(new Decimal(def.baseUpgradeCost).mul(Decimal.pow(def.upgradeCostGrowth, levelOffset)).ceil());
 }
@@ -553,7 +630,8 @@ export function getBaseClickValue(state: GameState): Decimal {
   const catClickMult = cat ? cat.bonusPasif.clickMult : 1;
   const clickUpgMult = getUpgradeMultiplierForTarget(state, 'click');
   const repMult = getReputationMultiplier(state.reputation);
-  const levelScale = 1 + Math.max(0, state.companyLevel - 1) * 0.5;
+  // Gentle click scaling: seed capital & emergency recovery, NOT a substitute for building the company!
+  const levelScale = 1 + Math.max(0, state.companyLevel - 1) * 0.25;
   const divMetrics = getDivisionMetrics(state);
 
   const baseFromLevel = new Decimal(BASE_CLICK_EARNING)
@@ -563,7 +641,8 @@ export function getBaseClickValue(state: GameState): Decimal {
     .mul(repMult)
     .mul(divMetrics.globalClickMult);
 
-  const cpsSynergy = getTotalCps(state).mul(0.02).mul(catClickMult);
+  // Tiny 0.25% net CPS synergy so clicking stays relevant for recovery without overpowering staff
+  const cpsSynergy = getNetCpsClamped(state).mul(0.0025).mul(catClickMult);
   const total = baseFromLevel.add(cpsSynergy);
 
   return Decimal.max(new Decimal(1), clampDecimal(total));
@@ -686,19 +765,32 @@ export function performWorkClick(state: GameState): WorkClickResult {
 
 export function getNextLevelThreshold(level: number): Decimal {
   const safeLevel = Math.max(1, Math.floor(level));
-  return Decimal.pow(10, safeLevel + 2);
+  if (safeLevel < COMPANY_LEVEL_THRESHOLDS.length) {
+    return new Decimal(COMPANY_LEVEL_THRESHOLDS[safeLevel] ?? 20_000);
+  }
+  const last = COMPANY_LEVEL_THRESHOLDS[COMPANY_LEVEL_THRESHOLDS.length - 1] ?? 160_000_000_000;
+  const extra = safeLevel - (COMPANY_LEVEL_THRESHOLDS.length - 1);
+  return new Decimal(last).mul(Decimal.pow(10, extra));
 }
 
 export function getCompanyLevelForTotalEarned(totalEarned: Decimal): number {
   const safe = clampDecimal(totalEarned);
-  if (safe.lt(1000)) {
-    return 1;
+  let level = 1;
+  for (let i = 1; i < COMPANY_LEVEL_THRESHOLDS.length; i += 1) {
+    if (safe.gte(COMPANY_LEVEL_THRESHOLDS[i]!)) {
+      level = i + 1;
+    } else {
+      return level;
+    }
   }
-  const log = safe.log10();
-  if (!Number.isFinite(log) || Number.isNaN(log) || log < 3) {
-    return 1;
+  const last = COMPANY_LEVEL_THRESHOLDS[COMPANY_LEVEL_THRESHOLDS.length - 1]!;
+  if (safe.gt(last)) {
+    const extra = Math.floor(safe.div(last).log10());
+    if (Number.isFinite(extra) && extra > 0) {
+      level += extra;
+    }
   }
-  return Math.max(1, Math.floor(log) - 1);
+  return level;
 }
 
 export function getLevelProgressRatio(state: GameState): number {
@@ -724,6 +816,10 @@ export interface ProgressUpdate {
   adminProjectReward: Decimal | null;
   legalFinePaidAmount: Decimal | null;
   legalAuditPassed: boolean;
+  hrResigned: Array<{ generatorId: GeneratorId; generatorName: string }>;
+  hrStarsSpawned: Array<{ generatorId: GeneratorId; generatorName: string }>;
+  hrEventTriggered: HrEventDef | null;
+  unexpectedCostPaid: { label: string; amount: Decimal } | null;
 }
 
 function getAchievementCurrentValue(state: GameState, ach: AchievementDef): Decimal {
@@ -820,6 +916,10 @@ export function updateUnlocksAndProgress(state: GameState): ProgressUpdate {
     adminProjectReward: null,
     legalFinePaidAmount: null,
     legalAuditPassed: false,
+    hrResigned: [],
+    hrStarsSpawned: [],
+    hrEventTriggered: null,
+    unexpectedCostPaid: null,
   };
 }
 
@@ -842,6 +942,10 @@ export function stepEconomy(state: GameState, dtSeconds: number): ProgressUpdate
     adminProjectReward: null,
     legalFinePaidAmount: null,
     legalAuditPassed: false,
+    hrResigned: [],
+    hrStarsSpawned: [],
+    hrEventTriggered: null,
+    unexpectedCostPaid: null,
   };
 
   if (!state.started) {
@@ -946,10 +1050,36 @@ export function stepEconomy(state: GameState, dtSeconds: number): ProgressUpdate
     }
   }
 
+  // Periodic fair small unexpected operational cost (never causes permanent game over)
+  let unexpectedCostPaid: { label: string; amount: Decimal } | null = null;
+  if (state.companyLevel >= 2 && state.money.gt(600)) {
+    state.unexpectedCostTimerDays += safeDt;
+    if (state.unexpectedCostTimerDays >= UNEXPECTED_COST_INTERVAL_DAYS) {
+      state.unexpectedCostTimerDays -= UNEXPECTED_COST_INTERVAL_DAYS;
+      const labels = ['Perbaikan listrik', 'Servis perangkat', 'Tagihan air tambahan', 'Pemeliharaan jaringan'];
+      const label = labels[Math.floor(state.inGameDays) % labels.length] ?? 'Biaya perawatan';
+      const cost = clampDecimal(Decimal.min(state.money.mul(0.05), Decimal.max(new Decimal(120), dailyOpex.mul(2.5))).ceil());
+      if (cost.gt(0) && state.money.gte(cost)) {
+        state.money = clampDecimal(state.money.sub(cost));
+        unexpectedCostPaid = { label, amount: cost };
+      }
+    }
+  }
+
+  // Stage 3: Centralized HR tick (moral drift, low-moral resign, high-moral star spawns, 90s HR events)
+  const hrStep = stepHr(state, safeDt, {
+    sarprasWarning: metrics.sarprasWarning,
+    hcgaWarning: metrics.hcgaWarning,
+  });
+
   const progress = updateUnlocksAndProgress(state);
   progress.adminProjectReward = adminProjectReward;
   progress.legalFinePaidAmount = legalFinePaidAmount;
   progress.legalAuditPassed = legalAuditPassed;
+  progress.hrResigned = hrStep.resigned;
+  progress.hrStarsSpawned = hrStep.starsSpawned;
+  progress.hrEventTriggered = hrStep.newEventTriggered;
+  progress.unexpectedCostPaid = unexpectedCostPaid;
   return progress;
 }
 

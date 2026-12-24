@@ -4,19 +4,36 @@ import {
   CATEGORY_MAP,
   DIVISIONS,
   GENERATORS,
+  HR_FACILITIES,
   type CategoryId,
   type DivisionId,
   type GeneratorId,
+  type HrFacilityId,
 } from './data';
 
 export type BuyMode = 1 | 10 | 100;
-export type TabId = 'tim' | 'divisi' | 'upgrade' | 'perusahaan' | 'pengaturan';
+export type TabId = 'kantor' | 'karyawan' | 'divisi' | 'lainnya';
 export type CompanySubTab = 'profil' | 'pencapaian';
+export type TeamSubTab = 'rekrut' | 'sdm';
 
 export interface DivisionState {
   unlocked: boolean;
   level: number;
   staff: number;
+}
+
+export interface GeneratorHrState {
+  moral: number; // 0..100
+  trainingLevel: number; // >= 0
+  salaryLevel: number; // >= 0 (each +1 raises salary by +15% and lifts target moral)
+  starCount: number; // 0..owned (each star employee has 5x productivity!)
+}
+
+export interface ActiveHrEventState {
+  eventId: string;
+  targetGeneratorId: GeneratorId | null;
+  postponed: boolean;
+  triggeredAtDay: number;
 }
 
 export interface GameState {
@@ -47,10 +64,21 @@ export interface GameState {
   legalFinesAvoided: number;
   legalFinesPaid: number;
   isDeficit: boolean;
+  unexpectedCostTimerDays: number;
+
+  // Stage 3: Deep & Lightweight HR System
+  hrByGenerator: Record<GeneratorId, GeneratorHrState>;
+  hrFacilities: Record<HrFacilityId, boolean>;
+  hrThrLastPaidDay: number;
+  hrEventCooldownSec: number;
+  activeHrEvent: ActiveHrEventState | null;
+  hrTotalResigned: number;
+  hrTotalStarsSpawned: number;
 
   // UI preferences
   buyMode: BuyMode;
   activeTab: TabId;
+  teamSubTab: TeamSubTab;
   companySubTab: CompanySubTab;
   enableParticles: boolean;
   lastSavedAt: number;
@@ -83,19 +111,28 @@ export interface SerializedGameState {
   legalFinesAvoided?: number;
   legalFinesPaid?: number;
   isDeficit?: boolean;
+  unexpectedCostTimerDays?: number;
+  hrByGenerator?: Record<GeneratorId, GeneratorHrState>;
+  hrFacilities?: Record<HrFacilityId, boolean>;
+  hrThrLastPaidDay?: number;
+  hrEventCooldownSec?: number;
+  activeHrEvent?: ActiveHrEventState | null;
+  hrTotalResigned?: number;
+  hrTotalStarsSpawned?: number;
   buyMode: BuyMode;
   activeTab: string;
+  teamSubTab?: TeamSubTab;
   companySubTab?: CompanySubTab;
   enableParticles: boolean;
   lastSavedAt: number;
   createdAt: number;
 }
 
-export const CURRENT_SAVE_VERSION = 2;
+export const CURRENT_SAVE_VERSION = 4;
 
 const VALID_CATEGORY_IDS = new Set<string>(BUSINESS_CATEGORIES.map((c) => c.id));
 const VALID_DIVISION_IDS = new Set<string>(DIVISIONS.map((d) => d.id));
-const VALID_TABS = new Set<TabId>(['tim', 'divisi', 'upgrade', 'perusahaan', 'pengaturan']);
+const VALID_TABS = new Set<TabId>(['kantor', 'karyawan', 'divisi', 'lainnya']);
 const VALID_BUY_MODES = new Set<BuyMode>([1, 10, 100]);
 
 const MAX_SAFE_DECIMAL_EXP = 1e12;
@@ -188,6 +225,27 @@ export function createInitialDivisions(companyLevel = 1): Record<DivisionId, Div
   return result;
 }
 
+export function createInitialHrByGenerator(): Record<GeneratorId, GeneratorHrState> {
+  const res = {} as Record<GeneratorId, GeneratorHrState>;
+  for (const def of GENERATORS) {
+    res[def.id] = {
+      moral: 72,
+      trainingLevel: 0,
+      salaryLevel: 0,
+      starCount: 0,
+    };
+  }
+  return res;
+}
+
+export function createInitialHrFacilities(): Record<HrFacilityId, boolean> {
+  return {
+    kopi: false,
+    ruang_istirahat: false,
+    bpjs: false,
+  };
+}
+
 export function createInitialState(): GameState {
   const now = Date.now();
   return {
@@ -216,8 +274,17 @@ export function createInitialState(): GameState {
     legalFinesAvoided: 0,
     legalFinesPaid: 0,
     isDeficit: false,
+    unexpectedCostTimerDays: 0,
+    hrByGenerator: createInitialHrByGenerator(),
+    hrFacilities: createInitialHrFacilities(),
+    hrThrLastPaidDay: -999,
+    hrEventCooldownSec: 55,
+    activeHrEvent: null,
+    hrTotalResigned: 0,
+    hrTotalStarsSpawned: 0,
     buyMode: 1,
-    activeTab: 'tim',
+    activeTab: 'karyawan',
+    teamSubTab: 'rekrut',
     companySubTab: 'profil',
     enableParticles: true,
     lastSavedAt: now,
@@ -248,6 +315,18 @@ export function serializeState(state: GameState): SerializedGameState {
     };
   }
 
+  const hrCopy = {} as Record<GeneratorId, GeneratorHrState>;
+  for (const def of GENERATORS) {
+    const hr = state.hrByGenerator[def.id];
+    const owned = safeNonNegInt(state.generators[def.id]);
+    hrCopy[def.id] = {
+      moral: Math.max(0, Math.min(100, safeNonNegNumber(hr.moral, 72))),
+      trainingLevel: safeNonNegInt(hr.trainingLevel),
+      salaryLevel: safeNonNegInt(hr.salaryLevel),
+      starCount: Math.min(owned, safeNonNegInt(hr.starCount)),
+    };
+  }
+
   return {
     version: CURRENT_SAVE_VERSION,
     started: state.started,
@@ -274,8 +353,17 @@ export function serializeState(state: GameState): SerializedGameState {
     legalFinesAvoided: safeNonNegInt(state.legalFinesAvoided),
     legalFinesPaid: safeNonNegInt(state.legalFinesPaid),
     isDeficit: Boolean(state.isDeficit),
+    unexpectedCostTimerDays: safeNonNegNumber(state.unexpectedCostTimerDays),
+    hrByGenerator: hrCopy,
+    hrFacilities: { ...state.hrFacilities },
+    hrThrLastPaidDay: Number.isFinite(state.hrThrLastPaidDay) ? state.hrThrLastPaidDay : -999,
+    hrEventCooldownSec: safeNonNegNumber(state.hrEventCooldownSec, 35),
+    activeHrEvent: state.activeHrEvent ? { ...state.activeHrEvent } : null,
+    hrTotalResigned: safeNonNegInt(state.hrTotalResigned),
+    hrTotalStarsSpawned: safeNonNegInt(state.hrTotalStarsSpawned),
     buyMode: state.buyMode,
     activeTab: state.activeTab,
+    teamSubTab: state.teamSubTab,
     companySubTab: state.companySubTab,
     enableParticles: state.enableParticles,
     lastSavedAt: safeNonNegNumber(state.lastSavedAt, Date.now()),
@@ -404,19 +492,84 @@ export function deserializeStateWithMeta(raw: unknown): DeserializedResult | nul
   base.legalFinesAvoided = safeNonNegInt(obj['legalFinesAvoided'], 0);
   base.legalFinesPaid = safeNonNegInt(obj['legalFinesPaid'], 0);
   base.isDeficit = Boolean(obj['isDeficit']);
+  base.unexpectedCostTimerDays = safeNonNegNumber(obj['unexpectedCostTimerDays'], 0);
+
+  // Stage 3 HR migration (compatible with v1 & v2 saves!)
+  base.hrByGenerator = createInitialHrByGenerator();
+  const rawHr = obj['hrByGenerator'];
+  if (rawHr && typeof rawHr === 'object') {
+    const hrRec = rawHr as Record<string, unknown>;
+    for (const def of GENERATORS) {
+      const entry = hrRec[def.id];
+      const owned = base.generators[def.id];
+      if (entry && typeof entry === 'object') {
+        const e = entry as Record<string, unknown>;
+        base.hrByGenerator[def.id] = {
+          moral: Math.max(0, Math.min(100, safeNonNegNumber(e['moral'], 72))),
+          trainingLevel: safeNonNegInt(e['trainingLevel'], 0),
+          salaryLevel: safeNonNegInt(e['salaryLevel'], 0),
+          starCount: Math.min(owned, safeNonNegInt(e['starCount'], 0)),
+        };
+      }
+    }
+  }
+
+  base.hrFacilities = createInitialHrFacilities();
+  const rawFac = obj['hrFacilities'];
+  if (rawFac && typeof rawFac === 'object') {
+    const fRec = rawFac as Record<string, unknown>;
+    for (const f of HR_FACILITIES) {
+      base.hrFacilities[f.id] = Boolean(fRec[f.id]);
+    }
+  }
+
+  const rawThr = obj['hrThrLastPaidDay'];
+  base.hrThrLastPaidDay = typeof rawThr === 'number' && Number.isFinite(rawThr) ? rawThr : -999;
+  base.hrEventCooldownSec = safeNonNegNumber(obj['hrEventCooldownSec'], 35);
+  base.hrTotalResigned = safeNonNegInt(obj['hrTotalResigned'], 0);
+  base.hrTotalStarsSpawned = safeNonNegInt(obj['hrTotalStarsSpawned'], 0);
+
+  const rawEvt = obj['activeHrEvent'];
+  if (rawEvt && typeof rawEvt === 'object') {
+    const ev = rawEvt as Record<string, unknown>;
+    if (typeof ev['eventId'] === 'string' && ev['eventId'].length > 0) {
+      const targetGen =
+        typeof ev['targetGeneratorId'] === 'string' &&
+        GENERATORS.some((g) => g.id === ev['targetGeneratorId'])
+          ? (ev['targetGeneratorId'] as GeneratorId)
+          : null;
+      base.activeHrEvent = {
+        eventId: ev['eventId'],
+        targetGeneratorId: targetGen,
+        postponed: Boolean(ev['postponed']),
+        triggeredAtDay: safeNonNegNumber(ev['triggeredAtDay'], base.inGameDays),
+      };
+    }
+  }
 
   const rawBuy = obj['buyMode'];
   base.buyMode = typeof rawBuy === 'number' && VALID_BUY_MODES.has(rawBuy as BuyMode) ? (rawBuy as BuyMode) : 1;
 
-  // Map legacy v1 'pencapaian' tab gracefully to 'perusahaan' + companySubTab 'pencapaian'
+  // Map legacy tabs (v1/v2/v3) cleanly onto the 4-item navigation (kantor, karyawan, divisi, lainnya)
   const rawTab = obj['activeTab'];
-  if (rawTab === 'pencapaian') {
-    base.activeTab = 'perusahaan';
-    base.companySubTab = 'pencapaian';
+  if (rawTab === 'tim') {
+    base.activeTab = 'karyawan';
+  } else if (rawTab === 'upgrade' || rawTab === 'perusahaan') {
+    base.activeTab = 'kantor';
+  } else if (rawTab === 'pengaturan' || rawTab === 'pencapaian') {
+    base.activeTab = 'lainnya';
   } else {
-    base.activeTab = typeof rawTab === 'string' && VALID_TABS.has(rawTab as TabId) ? (rawTab as TabId) : 'tim';
-    const rawSub = obj['companySubTab'];
-    base.companySubTab = rawSub === 'pencapaian' ? 'pencapaian' : 'profil';
+    base.activeTab = typeof rawTab === 'string' && VALID_TABS.has(rawTab as TabId) ? (rawTab as TabId) : 'karyawan';
+  }
+  const rawSub = obj['companySubTab'];
+  base.companySubTab = rawSub === 'pencapaian' ? 'pencapaian' : 'profil';
+  base.teamSubTab = obj['teamSubTab'] === 'sdm' ? 'sdm' : 'rekrut';
+
+  // Fair rebalance compensation when migrating from pre-v4 saves without erasing progress
+  if (migratedFromVersion !== null && migratedFromVersion < 4 && base.started) {
+    const bonus = new Decimal(base.companyLevel).mul(1_500);
+    base.money = base.money.add(bonus);
+    base.totalEarned = Decimal.max(base.totalEarned, base.money);
   }
 
   base.enableParticles = typeof obj['enableParticles'] === 'boolean' ? obj['enableParticles'] : true;

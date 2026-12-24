@@ -6,14 +6,18 @@ import {
   type SerializedGameState,
 } from './state';
 
+const SAVE_KEY_V4 = 'corponaut_save_v4';
+const SAVE_KEY_V3 = 'corponaut_save_v3';
 const SAVE_KEY_V2 = 'corponaut_save_v2';
 const SAVE_KEY_V1 = 'corponaut_save_v1';
+const FALLBACK_LS_KEY_V4 = 'corponaut_save_v4_fallback';
+const FALLBACK_LS_KEY_V3 = 'corponaut_save_v3_fallback';
 const FALLBACK_LS_KEY_V2 = 'corponaut_save_v2_fallback';
 const FALLBACK_LS_KEY_V1 = 'corponaut_save_v1_fallback';
 
 export interface LoadGameResult {
   state: GameState;
-  migratedFromV1: boolean;
+  migratedFromVersion: number | null;
 }
 
 export async function saveGame(state: GameState): Promise<boolean> {
@@ -21,11 +25,11 @@ export async function saveGame(state: GameState): Promise<boolean> {
   const payload = serializeState(state);
 
   try {
-    await set(SAVE_KEY_V2, payload);
+    await set(SAVE_KEY_V4, payload);
     return true;
   } catch {
     try {
-      window.localStorage.setItem(FALLBACK_LS_KEY_V2, JSON.stringify(payload));
+      window.localStorage.setItem(FALLBACK_LS_KEY_V4, JSON.stringify(payload));
       return true;
     } catch {
       return false;
@@ -34,38 +38,36 @@ export async function saveGame(state: GameState): Promise<boolean> {
 }
 
 export async function loadGameWithMeta(): Promise<LoadGameResult | null> {
-  // 1. Primary: read Save v2 from IndexedDB
-  try {
-    const storedV2 = await get<SerializedGameState | undefined>(SAVE_KEY_V2);
-    if (storedV2) {
-      const parsed = deserializeStateWithMeta(storedV2);
-      if (parsed) {
-        return { state: parsed.state, migratedFromV1: parsed.migratedFromVersion !== null };
+  // Primary IndexedDB lookup: v4 -> v3 -> v2 -> v1 (legacy saves preserved untouched!)
+  for (const [key, fallbackVer] of [
+    [SAVE_KEY_V4, null],
+    [SAVE_KEY_V3, 3],
+    [SAVE_KEY_V2, 2],
+    [SAVE_KEY_V1, 1],
+  ] as const) {
+    try {
+      const stored = await get<SerializedGameState | undefined>(key);
+      if (stored) {
+        const parsed = deserializeStateWithMeta(stored);
+        if (parsed) {
+          const migratedFrom = parsed.migratedFromVersion ?? fallbackVer;
+          if (migratedFrom !== null) {
+            void set(SAVE_KEY_V4, serializeState(parsed.state)).catch(() => {});
+          }
+          return { state: parsed.state, migratedFromVersion: migratedFrom };
+        }
       }
+    } catch {
+      // Fall through
     }
-  } catch {
-    // Fallback below if IndexedDB is blocked
   }
 
-  // 2. Migrate Save v1 from IndexedDB WITHOUT deleting corponaut_save_v1
-  try {
-    const storedV1 = await get<SerializedGameState | undefined>(SAVE_KEY_V1);
-    if (storedV1) {
-      const parsed = deserializeStateWithMeta(storedV1);
-      if (parsed) {
-        // Persist migrated v2 copy while preserving legacy v1 record untouched
-        void set(SAVE_KEY_V2, serializeState(parsed.state)).catch(() => {});
-        return { state: parsed.state, migratedFromV1: true };
-      }
-    }
-  } catch {
-    // Fallback below
-  }
-
-  // 3. Fallback localStorage v2 then v1
-  for (const [lsKey, isLegacy] of [
-    [FALLBACK_LS_KEY_V2, false],
-    [FALLBACK_LS_KEY_V1, true],
+  // Fallback localStorage: v4 -> v3 -> v2 -> v1
+  for (const [lsKey, fallbackVer] of [
+    [FALLBACK_LS_KEY_V4, null],
+    [FALLBACK_LS_KEY_V3, 3],
+    [FALLBACK_LS_KEY_V2, 2],
+    [FALLBACK_LS_KEY_V1, 1],
   ] as const) {
     try {
       const raw = window.localStorage.getItem(lsKey);
@@ -73,21 +75,19 @@ export async function loadGameWithMeta(): Promise<LoadGameResult | null> {
         const parsedJson: unknown = JSON.parse(raw);
         const parsed = deserializeStateWithMeta(parsedJson);
         if (parsed) {
-          if (isLegacy) {
+          const migratedFrom = parsed.migratedFromVersion ?? fallbackVer;
+          if (migratedFrom !== null) {
             try {
-              window.localStorage.setItem(FALLBACK_LS_KEY_V2, JSON.stringify(serializeState(parsed.state)));
+              window.localStorage.setItem(FALLBACK_LS_KEY_V4, JSON.stringify(serializeState(parsed.state)));
             } catch {
               // ignore
             }
           }
-          return {
-            state: parsed.state,
-            migratedFromV1: isLegacy || parsed.migratedFromVersion !== null,
-          };
+          return { state: parsed.state, migratedFromVersion: migratedFrom };
         }
       }
     } catch {
-      // continue to next fallback
+      // continue
     }
   }
 
@@ -101,14 +101,14 @@ export async function loadGame(): Promise<GameState | null> {
 
 export async function clearSave(): Promise<boolean> {
   let ok = true;
-  for (const key of [SAVE_KEY_V2, SAVE_KEY_V1]) {
+  for (const key of [SAVE_KEY_V4, SAVE_KEY_V3, SAVE_KEY_V2, SAVE_KEY_V1]) {
     try {
       await del(key);
     } catch {
       ok = false;
     }
   }
-  for (const lsKey of [FALLBACK_LS_KEY_V2, FALLBACK_LS_KEY_V1]) {
+  for (const lsKey of [FALLBACK_LS_KEY_V4, FALLBACK_LS_KEY_V3, FALLBACK_LS_KEY_V2, FALLBACK_LS_KEY_V1]) {
     try {
       window.localStorage.removeItem(lsKey);
     } catch {
